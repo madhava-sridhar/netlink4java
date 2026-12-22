@@ -16,6 +16,7 @@
 
 package com.network.netlink.facade;
 
+import com.network.netlink.core.NetlinkConstants;
 import com.network.netlink.util.Result;
 import com.network.netlink.facade.networking.NftablesManager;
 import com.network.netlink.facade.networking.RouteManager;
@@ -56,6 +57,10 @@ public final class NetlinkSystem implements AutoCloseable {
     public static Result<NetlinkSystem, String> openAll(short taskStatsFamilyId) {
         if (taskStatsFamilyId <= 0) {
             return Result.failure("Resolved TASKSTATS family ID must be positive: " + taskStatsFamilyId);
+        }
+        Result<Void, String> osCheck = NetlinkConstants.requireLinux();
+        if (osCheck instanceof Result.Failure<Void, String>(var osErr)) {
+            return Result.failure(osErr);
         }
 
         List<AutoCloseable> opened = new ArrayList<>();
@@ -112,6 +117,10 @@ public final class NetlinkSystem implements AutoCloseable {
      * that do not need system telemetry or elevated audit/uevent sockets can start cleanly.
      */
     public static Result<NetlinkSystem, String> openNetworkingOnly() {
+        Result<Void, String> osCheck = NetlinkConstants.requireLinux();
+        if (osCheck instanceof Result.Failure<Void, String>(var osErr)) {
+            return Result.failure(osErr);
+        }
         List<AutoCloseable> opened = new ArrayList<>();
 
         Result<RouteManager, String> routeRes = RouteManager.open();

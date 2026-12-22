@@ -16,12 +16,51 @@
 
 package com.network.netlink.core;
 
+import com.network.netlink.util.Result;
 import java.util.Locale;
 
 public final class NetlinkConstants {
 
     private static final boolean IS_MACOS =
         System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("mac");
+
+    /**
+     * Returns the current operating system name reported by {@code os.name},
+     * or {@code "unknown"} if the property is missing or blank.
+     */
+    public static String currentOsName() {
+        String osName = System.getProperty("os.name");
+        return (osName == null || osName.isBlank()) ? "unknown" : osName;
+    }
+
+    /**
+     * Returns {@code true} if the current JVM is running on Linux.
+     */
+    public static boolean isLinux() {
+        return isLinuxOs(System.getProperty("os.name"));
+    }
+
+    static boolean isLinuxOs(String osName) {
+        return osName != null && osName.toLowerCase(Locale.ROOT).contains("linux");
+    }
+
+    /**
+     * Validates that the current operating system is Linux.
+     * Returns {@link Result.Failure} with a descriptive unsupported-OS error on non-Linux systems.
+     */
+    public static Result<Void, String> requireLinux() {
+        return requireLinux(System.getProperty("os.name"));
+    }
+
+    static Result<Void, String> requireLinux(String osName) {
+        if (isLinuxOs(osName)) {
+            return Result.success(null);
+        }
+        String detected = (osName == null || osName.isBlank()) ? "unknown" : osName;
+        return Result.failure(
+            "Netlink sockets are only supported on Linux; unsupported operating system: " + detected
+        );
+    }
 
     /**
      * Address family constant for Netlink sockets (AF_NETLINK = 16).

@@ -16,6 +16,7 @@
 
 package com.network.netlink.facade;
 
+import com.network.netlink.core.NetlinkConstants;
 import com.network.netlink.core.NetlinkSocket;
 import com.network.netlink.facade.networking.NftablesManager;
 import com.network.netlink.facade.networking.RouteManager;
@@ -113,9 +114,20 @@ class NetlinkSystemTest {
 
     @Test
     @DisabledOnOs(OS.LINUX)
-    @DisplayName("should fail openAll and openNetworkingOnly cleanly on non-Linux OS")
+    @DisplayName("should fail openAll and openNetworkingOnly with unsupported OS error on non-Linux OS")
     void shouldFailCleanlyOnNonLinuxOs() {
-        assertTrue(NetlinkSystem.openNetworkingOnly().isFailure());
-        assertTrue(NetlinkSystem.openAll((short) 20).isFailure());
+        Result<NetlinkSystem, String> netOnly = NetlinkSystem.openNetworkingOnly();
+        assertTrue(netOnly.isFailure());
+        if (netOnly instanceof Result.Failure<NetlinkSystem, String>(var err)) {
+            assertTrue(err.contains("Linux"), "Expected Linux mention: " + err);
+            assertTrue(err.contains(NetlinkConstants.currentOsName()), "Expected OS name: " + err);
+        }
+
+        Result<NetlinkSystem, String> full = NetlinkSystem.openAll((short) 20);
+        assertTrue(full.isFailure());
+        if (full instanceof Result.Failure<NetlinkSystem, String>(var err)) {
+            assertTrue(err.contains("Linux"), "Expected Linux mention: " + err);
+            assertTrue(err.contains(NetlinkConstants.currentOsName()), "Expected OS name: " + err);
+        }
     }
 }
