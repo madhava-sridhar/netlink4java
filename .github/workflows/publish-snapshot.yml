@@ -1,0 +1,103 @@
+name: Publish Snapshot to Maven Central
+
+on:
+  schedule:
+    # Run every day at 12:00 AM UTC (00:00 UTC)
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Publish snapshot even if there were no commits in the last 24 hours'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Build, test, package, and sign without uploading snapshot to Maven Central'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-maven-central-snapshot
+  cancel-in-progress: false
+
+jobs:
+  publish-snapshot:
+    name: Nightly SNAPSHOT Publish (Java 25)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check for changes in the last 24 hours
+        id: changes
+        env:
+          FORCE_PUBLISH: ${{ inputs.force == true }}
+        run: |
+          COMMIT_COUNT=$(git rev-list --count --since="24 hours ago" HEAD)
+          echo "Commits on main in the last 24 hours: ${COMMIT_COUNT}"
+          if [ "$COMMIT_COUNT" -gt 0 ] || [ "$FORCE_PUBLISH" = "true" ]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No changes on main in the last 24 hours. Skipping SNAPSHOT publish."
+          fi
+
+      - name: Set up JDK 25 and Maven Central credentials
+        if: steps.changes.outputs.should_publish == 'true'
+        uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: 'temurin'
+          cache: 'maven'
+          server-id: central
+          server-username: SONATYPE_CENTRAL_USERNAME
+          server-password: SONATYPE_CENTRAL_PASSWORD
+
+      - name: Resolve <VERSION_TAG>-SNAPSHOT version
+        if: steps.changes.outputs.should_publish == 'true'
+        id: version
+        run: |
+          LATEST_TAG=$(git tag --merged HEAD --sort=-v:refname | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
+          if [ -n "$LATEST_TAG" ]; then
+            BASE_VERSION="${LATEST_TAG#v}"
+          else
+            POM_VERSION=$(mvn --batch-mode --no-transfer-progress help:evaluate -Dexpression=project.version -q -DforceStdout)
+            BASE_VERSION="${POM_VERSION%-SNAPSHOT}"
+          fi
+
+          SNAPSHOT_VERSION="${BASE_VERSION}-SNAPSHOT"
+          echo "Resolved SNAPSHOT version: ${SNAPSHOT_VERSION}"
+          echo "snapshot_version=${SNAPSHOT_VERSION}" >> "$GITHUB_OUTPUT"
+
+          mvn --batch-mode --no-transfer-progress versions:set \
+            -DnewVersion="${SNAPSHOT_VERSION}" \
+            -DgenerateBackupPoms=false
+
+      - name: Set up GPG signing key
+        if: steps.changes.outputs.should_publish == 'true'
+        uses: crazy-max/ghaction-import-gpg@v6
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      - name: Dry run (build, test, javadoc, and GPG sign)
+        if: steps.changes.outputs.should_publish == 'true' && inputs.dry_run == true
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: mvn --batch-mode --no-transfer-progress clean verify -P release
+
+      - name: Deploy SNAPSHOT to Maven Central
+        if: steps.changes.outputs.should_publish == 'true' && inputs.dry_run != true
+        env:
+          SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
+          SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: mvn --batch-mode --no-transfer-progress clean deploy -P release

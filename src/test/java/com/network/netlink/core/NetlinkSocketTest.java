@@ -64,15 +64,18 @@ class NetlinkSocketTest {
 
     @Test
     @DisabledOnOs(OS.LINUX)
-    @DisplayName("should fail cleanly when AF_NETLINK is unavailable on non-Linux OS")
+    @DisplayName("should report unsupported OS error without opening socket on non-Linux OS")
     void shouldFailCleanlyOnNonLinuxOs() {
         Result<NetlinkSocket, String> socketResult =
             NetlinkSocket.newSocket(NetlinkConstants.SOCK_RAW, 0);
 
-        assertTrue(NetlinkNative.isInitialized());
         assertTrue(socketResult.isFailure(), "Expected AF_NETLINK to fail cleanly on non-Linux OS");
         if (socketResult instanceof Result.Failure<NetlinkSocket, String>(var err)) {
-            assertFalse(err.isBlank());
+            assertTrue(err.contains("Linux"), "Expected unsupported OS error mentioning Linux: " + err);
+            assertTrue(
+                err.contains(NetlinkConstants.currentOsName()),
+                "Expected error to include detected OS name: " + err
+            );
         }
     }
 

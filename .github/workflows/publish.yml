@@ -1,25 +1,77 @@
-name: Publish to Maven Central
+name: Publish Stable Release to Maven Central
 
 on:
-  release:
-    types: [ published ]
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Stable release version to publish (e.g. 1.0.0)'
+        required: true
+        type: string
+      create_git_tag:
+        description: 'Create and push git tag v<release_version> after successful publish'
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: 'Build, test, package, and sign without uploading to Maven Central or pushing tag'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-maven-central-release
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish to Sonatype Central Portal
+  publish-release:
+    name: Publish Stable Release to Maven Central (Java 25)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Set up JDK 25
+      - name: Set up JDK 25 and Maven Central credentials
         uses: actions/setup-java@v4
         with:
           java-version: '25'
           distribution: 'temurin'
           cache: 'maven'
+          server-id: central
+          server-username: SONATYPE_CENTRAL_USERNAME
+          server-password: SONATYPE_CENTRAL_PASSWORD
+
+      - name: Validate and set stable release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+          CREATE_TAG: ${{ inputs.create_git_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          RELEASE_VERSION="${INPUT_VERSION#v}"
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid stable release version '${INPUT_VERSION}'. Expected semantic version like 1.0.0 (no -SNAPSHOT)."
+            exit 1
+          fi
+
+          TAG_NAME="v${RELEASE_VERSION}"
+          if [ "$CREATE_TAG" = "true" ] && [ "$DRY_RUN" != "true" ] && git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            echo "::error::Git tag '${TAG_NAME}' already exists."
+            exit 1
+          fi
+
+          echo "Setting project version to ${RELEASE_VERSION}"
+          echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+          mvn --batch-mode --no-transfer-progress versions:set \
+            -DnewVersion="${RELEASE_VERSION}" \
+            -DgenerateBackupPoms=false
 
       - name: Set up GPG signing key
         uses: crazy-max/ghaction-import-gpg@v6
@@ -27,25 +79,27 @@ jobs:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
 
-      - name: Configure Maven settings for Sonatype Central
-        run: |
-          mkdir -p ~/.m2
-          cat << 'EOF' > ~/.m2/settings.xml
-          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
-                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-                    xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
-            <servers>
-              <server>
-                <id>central</id>
-                <username>${env.SONATYPE_CENTRAL_USERNAME}</username>
-                <password>${env.SONATYPE_CENTRAL_PASSWORD}</password>
-              </server>
-            </servers>
-          </settings>
-          EOF
+      - name: Dry run (build, test, javadoc, and GPG sign)
+        if: inputs.dry_run == true
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: mvn --batch-mode --no-transfer-progress clean verify -P release
 
-      - name: Deploy and publish to Central Portal
+      - name: Deploy and publish stable release to Maven Central
+        if: inputs.dry_run != true
         env:
           SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
           SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: mvn --batch-mode --no-transfer-progress clean deploy -P release
+
+      - name: Create and push release git tag
+        if: inputs.create_git_tag == true && inputs.dry_run != true
+        env:
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG_NAME" -m "Release ${RELEASE_VERSION}"
+          git push origin "$TAG_NAME"
