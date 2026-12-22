@@ -1,0 +1,132 @@
+/*
+ * Copyright 2026 Madhava Sridhar
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.network.netlink.facade.system;
+
+import com.network.netlink.util.Result;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.nio.charset.StandardCharsets;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class UeventManagerTest {
+
+    @Test
+    @DisplayName("should parse null-delimited uevent buffer into structured Uevent")
+    void shouldParseNullDelimitedUevent() {
+        String payload = String.join("\0",
+            "add@/devices/virtual/net/veth0",
+            "ACTION=add",
+            "DEVPATH=/devices/virtual/net/veth0",
+            "SUBSYSTEM=net",
+            "DEVNAME=veth0",
+            "SEQNUM=1042"
+        ) + "\0";
+        byte[] raw = payload.getBytes(StandardCharsets.UTF_8);
+
+        try (UeventManager manager = new UeventManager(null);
+             Arena arena = Arena.ofConfined()) {
+
+            MemorySegment seg = arena.allocate(raw.length);
+            MemorySegment.copy(raw, 0, seg, ValueLayout.JAVA_BYTE, 0, raw.length);
+
+            Result<UeventManager.Uevent, String> res = manager.parseEvent(seg, raw.length);
+            assertTrue(res.isSuccess());
+
+            UeventManager.Uevent uevent = res.getOrThrow();
+            assertEquals("add@/devices/virtual/net/veth0", uevent.rawHeader());
+            assertEquals("add", uevent.action());
+            assertEquals("/devices/virtual/net/veth0", uevent.devPath());
+            assertEquals("net", uevent.subsystem());
+            assertEquals("veth0", uevent.devName());
+            assertEquals("1042", uevent.properties().get("SEQNUM"));
+
+            // Streaming zero-map property visitor with early stop
+            var foundAction = new String[1];
+            var visitedCount = new int[] { 0 };
+            assertTrue(manager.forEachEventProperty(seg, raw.length, (k, v) -> {
+                visitedCount[0]++;
+                if ("ACTION".equals(k)) {
+                    foundAction[0] = v;
+                    return false;
+                }
+                return true;
+            }).isSuccess());
+            assertEquals("add", foundAction[0]);
+            assertEquals(1, visitedCount[0]);
+        }
+    }
+
+    @Test
+    @DisplayName("should parse newline-delimited uevent bytes without explicit header")
+    void shouldParseKeyOnlyUevent() {
+        byte[] raw = "ACTION=remove\nDEVPATH=/devices/pci0\nSUBSYSTEM=pci\n".getBytes(StandardCharsets.UTF_8);
+        Result<UeventManager.Uevent, String> res = UeventManager.Uevent.fromBytes(raw);
+        assertTrue(res.isSuccess());
+
+        UeventManager.Uevent uevent = res.getOrThrow();
+        assertEquals("", uevent.rawHeader());
+        assertEquals("remove", uevent.action());
+        assertEquals("/devices/pci0", uevent.devPath());
+        assertEquals("pci", uevent.subsystem());
+        assertEquals("", uevent.devName());
+
+        // CRLF delimiters and values containing '='
+        byte[] crlf = "change@/devices/usb1\r\nACTION=change\r\nMODALIAS=usb:v1234=p5678\r\n"
+            .getBytes(StandardCharsets.UTF_8);
+        UeventManager.Uevent crlfEvent = UeventManager.Uevent.fromBytes(crlf).getOrThrow();
+        assertEquals("change@/devices/usb1", crlfEvent.rawHeader());
+        assertEquals("change", crlfEvent.action());
+        assertEquals("usb:v1234=p5678", crlfEvent.properties().get("MODALIAS"));
+    }
+
+    @Test
+    @DisplayName("should reject null, empty, oversized, or malformed uevent buffers")
+    void shouldRejectInvalidUeventInputs() {
+        assertTrue(UeventManager.Uevent.fromSegment(null, 10).isFailure());
+        assertTrue(UeventManager.Uevent.fromBytes(null).isFailure());
+        assertTrue(UeventManager.Uevent.fromBytes(new byte[0]).isFailure());
+        assertTrue(UeventManager.Uevent.fromBytes("\0\n\0".getBytes(StandardCharsets.UTF_8)).isFailure());
+
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment seg = arena.allocate(16);
+            assertTrue(UeventManager.Uevent.fromSegment(seg, 0).isFailure());
+            assertTrue(UeventManager.Uevent.fromSegment(seg, -1).isFailure());
+            assertTrue(UeventManager.Uevent.fromSegment(seg, 17).isFailure());
+        }
+    }
+
+    @Test
+    @EnabledOnOs(OS.LINUX)
+    @Tag("linux")
+    @DisplayName("should open live NETLINK_KOBJECT_UEVENT socket on Linux")
+    void shouldOpenLiveUeventManagerOnLinux() {
+        Result<UeventManager, String> openRes = UeventManager.open();
+        assertTrue(openRes.isSuccess(), () -> "NETLINK_KOBJECT_UEVENT failed: " + openRes);
+        try (UeventManager manager = openRes.getOrThrow()) {
+            assertTrue(manager.getFileDescriptor() >= 0);
+        }
+    }
+}
