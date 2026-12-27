@@ -1,19 +1,10 @@
-name: Publish Stable Release to Maven Central
+name: Stage Stable Release to Maven Central
 
 on:
   workflow_dispatch:
     inputs:
-      release_version:
-        description: 'Stable release version to publish (e.g. 1.0.0)'
-        required: true
-        type: string
-      create_git_tag:
-        description: 'Create and push git tag v<release_version> after successful publish'
-        required: false
-        default: true
-        type: boolean
       dry_run:
-        description: 'Build, test, package, and sign without uploading to Maven Central or pushing tag'
+        description: 'Build, test, javadoc, and GPG sign without uploading to Maven Central or pushing git tag'
         required: false
         default: false
         type: boolean
@@ -26,8 +17,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish-release:
-    name: Publish Stable Release to Maven Central (Java 25)
+  stage-release:
+    name: Stage Stable Release to Maven Central (Java 25)
     runs-on: ubuntu-latest
 
     steps:
@@ -48,32 +39,79 @@ jobs:
           server-username: SONATYPE_CENTRAL_USERNAME
           server-password: SONATYPE_CENTRAL_PASSWORD
 
-      - name: Validate and set stable release version
-        id: version
+      - name: Validate release branch, POM metadata, and git tag
+        id: validate
         env:
-          INPUT_VERSION: ${{ inputs.release_version }}
-          CREATE_TAG: ${{ inputs.create_git_tag }}
           DRY_RUN: ${{ inputs.dry_run }}
+          CURRENT_REF: ${{ github.ref }}
         run: |
-          RELEASE_VERSION="${INPUT_VERSION#v}"
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Invalid stable release version '${INPUT_VERSION}'. Expected semantic version like 1.0.0 (no -SNAPSHOT)."
-            exit 1
+          set -euo pipefail
+
+          POM_VERSION=$(mvn --batch-mode --no-transfer-progress help:evaluate -Dexpression=project.version -q -DforceStdout)
+          SCM_TAG=$(mvn --batch-mode --no-transfer-progress help:evaluate -Dexpression=project.scm.tag -q -DforceStdout)
+          EXPECTED_TAG="v${POM_VERSION}"
+
+          echo "Detected pom.xml version: ${POM_VERSION}"
+          echo "Detected pom.xml <scm><tag>: ${SCM_TAG}"
+          echo "Current ref: ${CURRENT_REF}"
+
+          check_tag_exists() {
+            local tag="$1"
+            if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null 2>&1; then
+              return 0
+            fi
+            local rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            elif [ "$rc" -eq 2 ]; then
+              return 1
+            else
+              echo "::error::Failed to query remote tags on origin (exit code ${rc})."
+              exit "$rc"
+            fi
+          }
+
+          if [ "$DRY_RUN" != "true" ]; then
+            if [ "$CURRENT_REF" != "refs/heads/main" ]; then
+              echo "::error::Stable releases must be dispatched from branch 'main' (got '${CURRENT_REF}'). Merge the release commit to 'main' first so nightly snapshots detect the tag."
+              exit 1
+            fi
+
+            if [[ ! "$POM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::pom.xml version '${POM_VERSION}' is not a valid stable semantic version (expected X.Y.Z with no -SNAPSHOT). Commit the release version in pom.xml on 'main' before running this workflow."
+              exit 1
+            fi
+
+            if [ "$SCM_TAG" != "$EXPECTED_TAG" ]; then
+              echo "::error::pom.xml <scm><tag> is '${SCM_TAG}', expected '${EXPECTED_TAG}' to match the release tag."
+              exit 1
+            fi
+
+            if check_tag_exists "$EXPECTED_TAG"; then
+              echo "::error::Git tag '${EXPECTED_TAG}' already exists. Refusing to stage a duplicate release."
+              exit 1
+            fi
+          else
+            if [ "$CURRENT_REF" != "refs/heads/main" ]; then
+              echo "::notice::Dry run on '${CURRENT_REF}'. Real releases must be dispatched from 'main'."
+            fi
+
+            if [[ "$POM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              if [ "$SCM_TAG" != "$EXPECTED_TAG" ]; then
+                echo "::error::pom.xml <scm><tag> is '${SCM_TAG}', expected '${EXPECTED_TAG}' for release version '${POM_VERSION}'."
+                exit 1
+              fi
+              if check_tag_exists "$EXPECTED_TAG"; then
+                echo "::warning::Git tag '${EXPECTED_TAG}' already exists."
+              fi
+            else
+              echo "::notice::Dry run with non-release pom.xml version '${POM_VERSION}'. Real releases require a committed X.Y.Z version and matching <scm><tag> on 'main'."
+            fi
           fi
 
-          TAG_NAME="v${RELEASE_VERSION}"
-          if [ "$CREATE_TAG" = "true" ] && [ "$DRY_RUN" != "true" ] && git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
-            echo "::error::Git tag '${TAG_NAME}' already exists."
-            exit 1
-          fi
-
-          echo "Setting project version to ${RELEASE_VERSION}"
-          echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
-
-          mvn --batch-mode --no-transfer-progress versions:set \
-            -DnewVersion="${RELEASE_VERSION}" \
-            -DgenerateBackupPoms=false
+          echo "release_version=${POM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${EXPECTED_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Set up GPG signing key
         uses: crazy-max/ghaction-import-gpg@v6
@@ -87,21 +125,99 @@ jobs:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: mvn --batch-mode --no-transfer-progress clean verify -P release
 
-      - name: Deploy and publish stable release to Maven Central
+      - name: Stage and validate release bundle on Maven Central Portal
+        id: stage
         if: inputs.dry_run != true
         env:
           SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
           SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-        run: mvn --batch-mode --no-transfer-progress clean deploy -P release
+        run: |
+          set -euo pipefail
+
+          LOG_FILE=$(mktemp)
+          trap 'rm -f "$LOG_FILE"' EXIT
+
+          # pom.xml configures central-publishing-maven-plugin with autoPublish=false and waitUntil=validated
+          mvn --batch-mode --no-transfer-progress clean deploy -P release | tee "$LOG_FILE"
+
+          DEPLOYMENT_ID=$(grep -Eo 'deploymentId: [0-9a-fA-F-]+' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
+          if [ -z "$DEPLOYMENT_ID" ]; then
+            DEPLOYMENT_ID=$(grep -Eo 'Deployment [0-9a-fA-F-]+ has been validated' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
+          fi
+
+          if [ -z "$DEPLOYMENT_ID" ]; then
+            echo "::error::Unable to extract Sonatype Central deploymentId from Maven output. Check https://central.sonatype.com/publishing/deployments before tagging."
+            exit 1
+          fi
+
+          echo "Staged and validated deploymentId: ${DEPLOYMENT_ID}"
+          echo "deployment_id=${DEPLOYMENT_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Create and push release git tag
-        if: inputs.create_git_tag == true && inputs.dry_run != true
+        id: tag
+        if: inputs.dry_run != true
         env:
-          TAG_NAME: ${{ steps.version.outputs.tag_name }}
-          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+          TAG_NAME: ${{ steps.validate.outputs.tag_name }}
+          RELEASE_VERSION: ${{ steps.validate.outputs.release_version }}
         run: |
+          set -euo pipefail
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG_NAME" -m "Release ${RELEASE_VERSION}"
-          git push origin "$TAG_NAME"
+          git push origin "refs/tags/${TAG_NAME}"
+
+      - name: Drop staged deployment on tag push failure
+        if: (failure() || cancelled()) && steps.stage.outcome == 'success' && steps.tag.outcome != 'success' && steps.stage.outputs.deployment_id != ''
+        env:
+          DEPLOYMENT_ID: ${{ steps.stage.outputs.deployment_id }}
+          SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
+          SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          echo "::warning::Tag push did not complete after staging. Dropping Sonatype Central deployment ${DEPLOYMENT_ID} to keep git and Maven Central in sync."
+          AUTH_TOKEN=$(printf '%s:%s' "$SONATYPE_CENTRAL_USERNAME" "$SONATYPE_CENTRAL_PASSWORD" | base64 | tr -d '\n')
+
+          if curl --fail --silent --show-error --request DELETE \
+            --header "Authorization: Bearer ${AUTH_TOKEN}" \
+            "https://central.sonatype.com/api/v1/publisher/deployment/${DEPLOYMENT_ID}"; then
+            echo "Successfully dropped staged deployment ${DEPLOYMENT_ID}."
+          else
+            echo "::error::Failed to automatically drop staged deployment ${DEPLOYMENT_ID}. Drop it manually at https://central.sonatype.com/publishing/deployments"
+            exit 1
+          fi
+
+      - name: Print manual publish instructions
+        if: inputs.dry_run != true
+        env:
+          RELEASE_VERSION: ${{ steps.validate.outputs.release_version }}
+          TAG_NAME: ${{ steps.validate.outputs.tag_name }}
+          DEPLOYMENT_ID: ${{ steps.stage.outputs.deployment_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Staged Release Ready for Manual Approval
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Git Tag (pushed on \`main\`):** \`${TAG_NAME}\` -> \`${COMMIT_SHA}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Central Portal URL:** https://central.sonatype.com/publishing/deployments
+
+          ### Next Steps
+          1. Open the [Sonatype Central Portal Deployments](https://central.sonatype.com/publishing/deployments) page and verify deployment \`${DEPLOYMENT_ID}\`.
+          2. Click **Publish** to permanently release \`${RELEASE_VERSION}\` to Maven Central, then bump \`pom.xml\` on \`main\` to the next \`-SNAPSHOT\` version and reset \`<scm><tag>HEAD</tag></scm>\`.
+          3. If you decide to **Drop** the staged deployment instead, delete the unpublished git tag so snapshots and future releases stay consistent:
+             \`\`\`bash
+             git push --delete origin ${TAG_NAME}
+             \`\`\`
+          EOF
+
+          echo "================================================================"
+          echo "Staged release ${RELEASE_VERSION} is VALIDATED and awaiting manual approval."
+          echo "Git tag pushed : ${TAG_NAME} (${COMMIT_SHA})"
+          echo "Deployment ID  : ${DEPLOYMENT_ID}"
+          echo "Central Portal : https://central.sonatype.com/publishing/deployments"
+          echo "If you Drop instead of Publish, delete the tag: git push --delete origin ${TAG_NAME}"
+          echo "================================================================"
