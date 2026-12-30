@@ -14,6 +14,8 @@ permissions:
 
 concurrency:
   group: publish-maven-central-release
+  # Serialize release runs instead of cancelling an active one mid-upload or mid-tag-push,
+  # preventing orphaned Sonatype Central deployments or out-of-sync git tags.
   cancel-in-progress: false
 
 jobs:
@@ -136,14 +138,40 @@ jobs:
           set -euo pipefail
 
           LOG_FILE=$(mktemp)
-          trap 'rm -f "$LOG_FILE"' EXIT
+          DEPLOYMENT_ID=""
+
+          extract_deployment_id() {
+            if [ -z "$DEPLOYMENT_ID" ] && [ -f "$LOG_FILE" ]; then
+              DEPLOYMENT_ID=$(grep -Eo 'deploymentId: [0-9a-fA-F-]+' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
+              if [ -z "$DEPLOYMENT_ID" ]; then
+                DEPLOYMENT_ID=$(grep -Eo 'Deployment [0-9a-fA-F-]+ has been validated' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
+              fi
+            fi
+          }
+
+          cleanup() {
+            extract_deployment_id
+            if [ -n "$DEPLOYMENT_ID" ]; then
+              echo "deployment_id=${DEPLOYMENT_ID}" >> "$GITHUB_OUTPUT"
+            fi
+            rm -f "$LOG_FILE"
+          }
+
+          trap cleanup EXIT
+          trap 'exit 143' TERM
+          trap 'exit 130' INT
 
           # pom.xml configures central-publishing-maven-plugin with autoPublish=false and waitUntil=validated
-          mvn --batch-mode --no-transfer-progress clean deploy -P release | tee "$LOG_FILE"
+          MVN_RC=0
+          mvn --batch-mode --no-transfer-progress clean deploy -P release 2>&1 | tee "$LOG_FILE" || MVN_RC=$?
 
-          DEPLOYMENT_ID=$(grep -Eo 'deploymentId: [0-9a-fA-F-]+' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
-          if [ -z "$DEPLOYMENT_ID" ]; then
-            DEPLOYMENT_ID=$(grep -Eo 'Deployment [0-9a-fA-F-]+ has been validated' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
+          extract_deployment_id
+
+          if [ "$MVN_RC" -ne 0 ]; then
+            if [ -n "$DEPLOYMENT_ID" ]; then
+              echo "::warning::Maven staging/validation failed (exit code ${MVN_RC}) after uploading deploymentId ${DEPLOYMENT_ID}. Recovery step will inspect and clean up this deployment."
+            fi
+            exit "$MVN_RC"
           fi
 
           if [ -z "$DEPLOYMENT_ID" ]; then
@@ -152,7 +180,6 @@ jobs:
           fi
 
           echo "Staged and validated deploymentId: ${DEPLOYMENT_ID}"
-          echo "deployment_id=${DEPLOYMENT_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Create and push release git tag
         id: tag
@@ -168,24 +195,115 @@ jobs:
           git tag -a "$TAG_NAME" -m "Release ${RELEASE_VERSION}"
           git push origin "refs/tags/${TAG_NAME}"
 
-      - name: Drop staged deployment on tag push failure
-        if: (failure() || cancelled()) && steps.stage.outcome == 'success' && steps.tag.outcome != 'success' && steps.stage.outputs.deployment_id != ''
+      - name: Reconcile or drop staged deployment on failure/cancellation
+        if: (failure() || cancelled()) && inputs.dry_run != true && steps.stage.outputs.deployment_id != ''
         env:
+          STAGE_OUTCOME: ${{ steps.stage.outcome }}
+          TAG_NAME: ${{ steps.validate.outputs.tag_name }}
+          RELEASE_VERSION: ${{ steps.validate.outputs.release_version }}
+          COMMIT_SHA: ${{ github.sha }}
           DEPLOYMENT_ID: ${{ steps.stage.outputs.deployment_id }}
           SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
           SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
         run: |
           set -euo pipefail
 
-          echo "::warning::Tag push did not complete after staging. Dropping Sonatype Central deployment ${DEPLOYMENT_ID} to keep git and Maven Central in sync."
+          # Check actual remote tag state before deciding whether to retain or drop the deployment
+          REMOTE_LINES=""
+          LS_RC=0
+          REMOTE_LINES=$(git ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}" 2>&1) || LS_RC=$?
+
+          if [ "$LS_RC" -ne 0 ]; then
+            echo "::error::Unable to query remote tag '${TAG_NAME}' on origin (exit code ${LS_RC}): ${REMOTE_LINES}. Refusing to blindly delete deployment ${DEPLOYMENT_ID}."
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Manual Reconciliation Required
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Expected Git Tag:** \`${TAG_NAME}\` -> \`${COMMIT_SHA}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Stage Step Outcome:** \`${STAGE_OUTCOME}\`
+          - **Reason:** Failed to query remote tag state on \`origin\`, so deployment \`${DEPLOYMENT_ID}\` was **not** deleted automatically.
+
+          Check whether \`${TAG_NAME}\` exists on \`origin\` and inspect deployment \`${DEPLOYMENT_ID}\` at https://central.sonatype.com/publishing/deployments.
+          EOF
+            exit 1
+          fi
+
+          REMOTE_TAG_COMMIT=""
+          if [ -n "$REMOTE_LINES" ]; then
+            REMOTE_TAG_COMMIT=$(printf '%s\n' "$REMOTE_LINES" | awk -v ref="refs/tags/${TAG_NAME}^{}" '$2 == ref { print $1 }')
+            if [ -z "$REMOTE_TAG_COMMIT" ]; then
+              REMOTE_TAG_COMMIT=$(printf '%s\n' "$REMOTE_LINES" | awk -v ref="refs/tags/${TAG_NAME}" '$2 == ref { print $1 }')
+            fi
+          fi
+
+          if [ "$STAGE_OUTCOME" = "success" ] && [ -n "$REMOTE_TAG_COMMIT" ] && [ "$REMOTE_TAG_COMMIT" = "$COMMIT_SHA" ]; then
+            echo "::notice::Remote tag '${TAG_NAME}' is already present on origin pointing to ${COMMIT_SHA}. Retaining validated Sonatype Central deployment ${DEPLOYMENT_ID}."
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Staged Release Retained (Remote Tag Already Present)
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Git Tag (confirmed on \`origin\`):** \`${TAG_NAME}\` -> \`${COMMIT_SHA}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Central Portal URL:** https://central.sonatype.com/publishing/deployments
+
+          The tag push step did not report success, but \`origin\` already has \`${TAG_NAME}\` pointing to \`${COMMIT_SHA}\`.
+          Validated deployment \`${DEPLOYMENT_ID}\` was **retained** so git and Maven Central remain in sync.
+          You can **Publish** it in the Central Portal, or **Drop** it and delete the tag (\`git push --delete origin ${TAG_NAME}\`).
+          EOF
+            exit 0
+          fi
+
           AUTH_TOKEN=$(printf '%s:%s' "$SONATYPE_CENTRAL_USERNAME" "$SONATYPE_CENTRAL_PASSWORD" | base64 | tr -d '\n')
 
-          if curl --fail --silent --show-error --request DELETE \
+          # Query current deployment state for diagnostics (best-effort)
+          DEPLOYMENT_STATE="UNKNOWN"
+          STATUS_BODY=$(curl --silent --show-error --request POST \
             --header "Authorization: Bearer ${AUTH_TOKEN}" \
-            "https://central.sonatype.com/api/v1/publisher/deployment/${DEPLOYMENT_ID}"; then
-            echo "Successfully dropped staged deployment ${DEPLOYMENT_ID}."
+            "https://central.sonatype.com/api/v1/publisher/status?id=${DEPLOYMENT_ID}" 2>/dev/null || true)
+          if [ -n "$STATUS_BODY" ]; then
+            PARSED_STATE=$(printf '%s' "$STATUS_BODY" | jq -r '.deploymentState // empty' 2>/dev/null || true)
+            if [ -n "$PARSED_STATE" ]; then
+              DEPLOYMENT_STATE="$PARSED_STATE"
+            fi
+          fi
+
+          echo "::warning::Releasing step did not complete cleanly (stage=${STAGE_OUTCOME}, remote_tag_commit=${REMOTE_TAG_COMMIT:-absent}, deployment_state=${DEPLOYMENT_STATE}). Attempting to drop untagged Sonatype Central deployment ${DEPLOYMENT_ID}."
+
+          DELETE_RESP_FILE=$(mktemp)
+          trap 'rm -f "$DELETE_RESP_FILE"' EXIT
+
+          HTTP_CODE=$(curl --silent --show-error --output "$DELETE_RESP_FILE" --write-out '%{http_code}' \
+            --request DELETE \
+            --header "Authorization: Bearer ${AUTH_TOKEN}" \
+            "https://central.sonatype.com/api/v1/publisher/deployment/${DEPLOYMENT_ID}" || true)
+
+          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then
+            echo "Successfully dropped untagged deployment ${DEPLOYMENT_ID} (previous state: ${DEPLOYMENT_STATE})."
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Untagged Deployment Cleaned Up
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\` (dropped; previous state: \`${DEPLOYMENT_STATE}\`)
+          - **Stage Step Outcome:** \`${STAGE_OUTCOME}\`
+          EOF
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "::notice::Deployment ${DEPLOYMENT_ID} was already absent on Sonatype Central (HTTP 404)."
           else
-            echo "::error::Failed to automatically drop staged deployment ${DEPLOYMENT_ID}. Drop it manually at https://central.sonatype.com/publishing/deployments"
+            RESP_BODY=$(cat "$DELETE_RESP_FILE" 2>/dev/null || true)
+            echo "::error::Failed to automatically drop deployment ${DEPLOYMENT_ID} (HTTP ${HTTP_CODE}, state: ${DEPLOYMENT_STATE}): ${RESP_BODY}. Clean it up manually at https://central.sonatype.com/publishing/deployments"
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Retained Deployment Requires Manual Cleanup
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Last Observed State:** \`${DEPLOYMENT_STATE}\`
+          - **Stage Step Outcome:** \`${STAGE_OUTCOME}\`
+          - **DELETE API HTTP Status:** \`${HTTP_CODE}\`
+          - **Central Portal URL:** https://central.sonatype.com/publishing/deployments
+
+          Note: Deployments still in \`PENDING\` or \`VALIDATING\` cannot be deleted until validation finishes. Once settled, drop deployment \`${DEPLOYMENT_ID}\` in the Central Portal before retrying.
+          EOF
             exit 1
           fi
 

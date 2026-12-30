@@ -22,6 +22,8 @@ permissions:
 
 concurrency:
   group: publish-maven-central-snapshot
+  # Serialize snapshot publishes instead of cancelling an active upload to Sonatype Central
+  # mid-flight, avoiding partial/corrupted snapshot artifacts.
   cancel-in-progress: false
 
 jobs:
