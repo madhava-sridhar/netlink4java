@@ -208,8 +208,9 @@ Stable releases use a two-phase staged workflow (`.github/workflows/publish.yml`
    - Open the deployment URL and `deploymentId` logged in the workflow summary (`https://central.sonatype.com/publishing/deployments`).
    - Verify the staged artifacts and click **Publish** to release `X.Y.Z` permanently to Maven Central.
    - If you click **Drop** instead, also remove the unpublished git tag: `git push --delete origin vX.Y.Z`.
-4. **Bump `main` to the next `-SNAPSHOT` version:**
-   - Update `<version>` in `pom.xml` to the next `-SNAPSHOT` (e.g. `1.0.1-SNAPSHOT`) and reset `<scm><tag>` to `HEAD`, then commit and push/merge to `main`.
+4. **Reset `main` for ongoing development:**
+   - Update `<version>` in `pom.xml` to a development `-SNAPSHOT` (e.g. `1.0.1-SNAPSHOT`) and reset `<scm><tag>` to `HEAD`, then commit and push/merge to `main`.
+   - **Nightly snapshot versioning:** `.github/workflows/publish-snapshot.yml` publishes nightly snapshots at 00:00 UTC (when `main` has commits in the last 24 hours) under `<latest-release-tag>-SNAPSHOT` (e.g. `1.0.0-SNAPSHOT` while `v1.0.0` is the latest reachable tag on `main`, falling back to `<pom-version>-SNAPSHOT` before any release tag exists)—not under the bumped `pom.xml` next-version snapshot coordinate.
 
 ## Notes
 
