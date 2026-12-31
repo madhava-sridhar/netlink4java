@@ -104,8 +104,9 @@ public final class RouteAndNftablesExample {
 
             // -------------------------------------------------------------------------------------
             // Step 4: Create an nftables table named "filter" in the dual-stack INET family
-            // via NETLINK_NETFILTER (NFNL_SUBSYS_NFTABLES | NFT_MSG_NEWTABLE + nfgenmsg +
-            // NFTA_TABLE_NAME="filter") with NLM_F_CREATE | NLM_F_ACK and await the kernel ACK.
+            // via NETLINK_NETFILTER (type = (NFNL_SUBSYS_NFTABLES << 8) | (NFT_MSG_NEWTABLE & 0xFF)
+            // via NftablesManager.nftMsgType() + nfgenmsg + NFTA_TABLE_NAME="filter") with
+            // NLM_F_CREATE | NLM_F_ACK and await the kernel ACK.
             // -------------------------------------------------------------------------------------
             Result<Void, String> addTable = nftables.createTable(NftablesManager.NFPROTO_INET, "filter");
 
