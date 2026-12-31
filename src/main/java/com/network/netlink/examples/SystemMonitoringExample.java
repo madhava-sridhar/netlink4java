@@ -113,19 +113,22 @@ public final class SystemMonitoringExample {
             System.out.println("Decoded AuditStatus: enabled=" + roundTripped.enabled() + ", pid=" + roundTripped.pid());
 
             // -------------------------------------------------------------------------------------
-            // Step 2b: Decode 64-bit CPU delay accounting counters from an off-heap segment.
+            // Step 2b: Decode 64-bit CPU delay accounting counters from a `struct taskstats` slice.
             //
-            // Populates four 8-byte little-endian longs (32 bytes total):
-            //   - offset  0: cpuCount             = 10 scheduling events
-            //   - offset  8: cpuRunRealTotalNs    = 5,000,000 ns wall-clock runtime
-            //   - offset 16: cpuRunVirtualTotalNs = 4,200,000 ns virtual/CPU runtime
-            //   - offset 24: cpuDelayTotalNs      =   120,000 ns run-queue wait delay
+            // Populates a 64-bit Linux `struct taskstats` buffer (minimum 80 bytes) at real kernel
+            // <linux/taskstats.h> offsets:
+            //   - offset  0: version               = 12 (__u16)
+            //   - offset 16: cpu_count             = 10 scheduling events
+            //   - offset 24: cpu_delay_total       = 120,000 ns run-queue wait delay
+            //   - offset 64: cpu_run_real_total    = 5,000,000 ns wall-clock runtime
+            //   - offset 72: cpu_run_virtual_total = 4,200,000 ns virtual/CPU runtime
             // -------------------------------------------------------------------------------------
-            MemorySegment statsSeg = arena.allocate(32, 8);
-            statsSeg.set(ValueLayout.JAVA_LONG, 0, 10L);
-            statsSeg.set(ValueLayout.JAVA_LONG, 8, 5_000_000L);
-            statsSeg.set(ValueLayout.JAVA_LONG, 16, 4_200_000L);
-            statsSeg.set(ValueLayout.JAVA_LONG, 24, 120_000L);
+            MemorySegment statsSeg = arena.allocate(TaskStatsManager.TASKSTATS_MIN_BYTES, 8);
+            statsSeg.set(ValueLayout.JAVA_SHORT, TaskStatsManager.TASKSTATS_OFFSET_VERSION, (short) 12);
+            statsSeg.set(ValueLayout.JAVA_LONG, TaskStatsManager.TASKSTATS_OFFSET_CPU_COUNT, 10L);
+            statsSeg.set(ValueLayout.JAVA_LONG, TaskStatsManager.TASKSTATS_OFFSET_CPU_DELAY_TOTAL, 120_000L);
+            statsSeg.set(ValueLayout.JAVA_LONG, TaskStatsManager.TASKSTATS_OFFSET_CPU_RUN_REAL_TOTAL, 5_000_000L);
+            statsSeg.set(ValueLayout.JAVA_LONG, TaskStatsManager.TASKSTATS_OFFSET_CPU_RUN_VIRTUAL_TOTAL, 4_200_000L);
             TaskStatsManager.CpuDelayStats cpuStats = TaskStatsManager.CpuDelayStats.fromSegment(statsSeg).getOrThrow();
             System.out.println("Decoded CpuDelayStats: cpuDelayTotalNs=" + cpuStats.cpuDelayTotalNs());
 

@@ -110,6 +110,64 @@ class PsampleManagerTest {
 
             // Subscription with offline null socket fails cleanly
             assertTrue(manager.subscribePacketSamples().isFailure());
+            assertTrue(manager.unsubscribePacketSamples().isFailure());
+            assertTrue(manager.subscribeConfigEvents().isFailure());
+            assertTrue(manager.unsubscribeConfigEvents().isFailure());
+
+            // Typed SamplePacket decoding including extended psample attributes
+            byte[] cookie = new byte[] { 0x0a, 0x0b };
+            MemorySegment richSample = NetlinkMessageBuilder.create((short) 28)
+                .genericHeader(PsampleManager.PSAMPLE_CMD_SAMPLE, (byte) 1, (short) 0)
+                .attrShort(PsampleManager.PSAMPLE_ATTR_IIFINDEX, (short) 2)
+                .attrShort(PsampleManager.PSAMPLE_ATTR_OIFINDEX, (short) 5)
+                .attrInt(PsampleManager.PSAMPLE_ATTR_ORIGSIZE, 1500)
+                .attrInt(PsampleManager.PSAMPLE_ATTR_SAMPLE_GROUP, 7)
+                .attrInt(PsampleManager.PSAMPLE_ATTR_GROUP_SEQ, 99)
+                .attrInt(PsampleManager.PSAMPLE_ATTR_SAMPLE_RATE, 256)
+                .attrBytes(PsampleManager.PSAMPLE_ATTR_DATA, packetBytes)
+                .attrShort(PsampleManager.PSAMPLE_ATTR_OUT_TC, (short) 3)
+                .attrLong(PsampleManager.PSAMPLE_ATTR_OUT_TC_OCC, 4096L)
+                .attrLong(PsampleManager.PSAMPLE_ATTR_LATENCY, 1500L)
+                .attrLong(PsampleManager.PSAMPLE_ATTR_TIMESTAMP, 1_700_000_000_000L)
+                .attrShort(PsampleManager.PSAMPLE_ATTR_PROTO, (short) 0x0800)
+                .attrBytes(PsampleManager.PSAMPLE_ATTR_USER_COOKIE, cookie)
+                .build(arena)
+                .getOrThrow();
+
+            var decodedPackets = manager.parseSamplePackets(richSample, richSample.byteSize()).getOrThrow();
+            assertEquals(1, decodedPackets.size());
+            var pkt = decodedPackets.getFirst();
+            assertEquals(2, pkt.iifIndex());
+            assertEquals(5, pkt.oifIndex());
+            assertEquals(1500, pkt.origSize());
+            assertEquals(7, pkt.sampleGroup());
+            assertEquals(99, pkt.groupSeq());
+            assertEquals(256, pkt.sampleRate());
+            assertArrayEquals(packetBytes, pkt.data());
+            assertEquals(3, pkt.outTc());
+            assertEquals(4096L, pkt.outTcOcc());
+            assertEquals(1500L, pkt.latencyNs());
+            assertEquals(1_700_000_000_000L, pkt.timestampNs());
+            assertEquals(0x0800, pkt.proto());
+            assertArrayEquals(cookie, pkt.userCookie());
+
+            // Sample group dump request & SampleGroupInfo decoder
+            MemorySegment dumpGroups = manager.buildDumpSampleGroups(arena).getOrThrow();
+            var parsedDump = NetlinkMessageParser.parseMessages(dumpGroups, dumpGroups.byteSize()).getOrThrow().getFirst();
+            assertTrue((parsedDump.flags() & GenericNetlinkManager.NLM_F_DUMP) == GenericNetlinkManager.NLM_F_DUMP);
+
+            MemorySegment groupReply = NetlinkMessageBuilder.create((short) 28)
+                .genericHeader(PsampleManager.PSAMPLE_CMD_NEW_GROUP, (byte) 1, (short) 0)
+                .attrInt(PsampleManager.PSAMPLE_ATTR_SAMPLE_GROUP, 7)
+                .attrInt(PsampleManager.PSAMPLE_ATTR_GROUP_REFCOUNT, 3)
+                .attrInt(PsampleManager.PSAMPLE_ATTR_GROUP_SEQ, 42)
+                .build(arena)
+                .getOrThrow();
+            var groups = manager.parseSampleGroups(groupReply, groupReply.byteSize()).getOrThrow();
+            assertEquals(1, groups.size());
+            assertEquals(7, groups.getFirst().groupId());
+            assertEquals(3, groups.getFirst().refCount());
+            assertEquals(42, groups.getFirst().seq());
         }
     }
 

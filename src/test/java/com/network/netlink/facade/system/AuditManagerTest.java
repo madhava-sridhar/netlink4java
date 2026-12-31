@@ -98,6 +98,77 @@ class AuditManagerTest {
             byte[] payloadBytes = parsedUser.getFirst().payload().toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
             String decoded = new String(payloadBytes, 0, "login=ok".length(), StandardCharsets.UTF_8);
             assertEquals("login=ok", decoded);
+
+            // Reject out-of-range user audit type (1050 is not in 1005 / 1100..1199 / 2100..2999)
+            assertTrue(manager.buildUserAuditMessage((short) 1050, "invalid", arena).isFailure());
+
+            // Event stream decoder
+            var events = manager.parseEvents(userRes.getOrThrow(), userRes.getOrThrow().byteSize()).getOrThrow();
+            assertEquals(1, events.size());
+            assertEquals("login=ok", events.getFirst().text());
+
+            // Convenience status builders
+            assertTrue(manager.buildEnableRequest(true, arena).isSuccess());
+            assertTrue(manager.buildRegisterDaemonPidRequest(1234, arena).isSuccess());
+            assertTrue(manager.buildSetRateLimitRequest(500, arena).isSuccess());
+            assertTrue(manager.buildSetBacklogLimitRequest(8192, arena).isSuccess());
+            assertTrue(manager.buildGetSignalInfoRequest(arena).isSuccess());
+
+            // Extended 44-byte AuditStatus decode
+            MemorySegment extStatusSeg = arena.allocate(AuditManager.ExtendedAuditStatus.FULL_BYTE_SIZE, 4);
+            var extExpected = new AuditManager.ExtendedAuditStatus(
+                AuditManager.AUDIT_STATUS_ENABLED, 1, AuditManager.AUDIT_FAIL_PRINTK,
+                999, 100, 8192, 5, 12, 0x3, 60000, 15
+            );
+            extExpected.writeTo(extStatusSeg, 0L);
+            MemorySegment extReply = com.network.netlink.buffer.NetlinkMessageBuilder.create(AuditManager.AUDIT_GET)
+                .rawHeader(extStatusSeg)
+                .build(arena).getOrThrow();
+            assertEquals(extExpected, manager.parseStatusReply(extReply, extReply.byteSize()).getOrThrow());
+
+            // Audit features round-trip
+            assertTrue(manager.buildGetFeaturesRequest(arena).isSuccess());
+            var features = new AuditManager.AuditFeatures(AuditManager.AUDIT_FEATURE_VERSION, 0x1, 0x1, 0x0);
+            MemorySegment setFeat = manager.buildSetFeaturesRequest(features, arena).getOrThrow();
+            var parsedFeatMsg = manager.parseIncomingStream(setFeat, setFeat.byteSize()).getOrThrow().getFirst();
+            assertEquals(AuditManager.AUDIT_SET_FEATURE, parsedFeatMsg.type());
+            assertEquals(features, AuditManager.AuditFeatures.fromSegment(parsedFeatMsg.payload()).getOrThrow());
+
+            // Audit rules (AUDIT_ADD_RULE / AUDIT_DEL_RULE / AUDIT_LIST_RULES) round-trip
+            assertTrue(manager.buildListRulesRequest(arena).isSuccess());
+            byte[] keyBytes = "exec_monitor".getBytes(StandardCharsets.UTF_8);
+            var rule = new AuditManager.AuditRuleData(
+                AuditManager.AUDIT_FILTER_EXIT,
+                AuditManager.AUDIT_ALWAYS,
+                null,
+                new int[] { AuditManager.AUDIT_UID, AuditManager.AUDIT_FILTERKEY },
+                new int[] { 0, keyBytes.length },
+                new int[] { AuditManager.AUDIT_EQUAL, AuditManager.AUDIT_EQUAL },
+                keyBytes
+            ).withSyscall(59); // execve on x86_64
+            assertTrue(rule.matchesSyscall(59));
+
+            MemorySegment addRuleMsg = manager.buildAddRuleRequest(rule, arena).getOrThrow();
+            MemorySegment delRuleMsg = manager.buildDeleteRuleRequest(rule, arena).getOrThrow();
+            assertEquals(AuditManager.AUDIT_DEL_RULE,
+                manager.parseIncomingStream(delRuleMsg, delRuleMsg.byteSize()).getOrThrow().getFirst().type());
+
+            // Verify rule decoding via AUDIT_LIST_RULES message
+            MemorySegment rulePayload = arena.allocate(rule.byteSize(), 4);
+            rule.writeTo(rulePayload, 0L);
+            MemorySegment listRuleReply = com.network.netlink.buffer.NetlinkMessageBuilder.create(AuditManager.AUDIT_LIST_RULES)
+                .rawHeader(rulePayload)
+                .build(arena).getOrThrow();
+            var decodedRules = manager.parseRulesReply(listRuleReply, listRuleReply.byteSize()).getOrThrow();
+            assertEquals(1, decodedRules.size());
+            assertTrue(decodedRules.getFirst().matchesSyscall(59));
+            assertEquals(2, decodedRules.getFirst().fields().length);
+            assertEquals("exec_monitor", new String(decodedRules.getFirst().stringBuf(), StandardCharsets.UTF_8));
+            assertTrue(addRuleMsg.byteSize() > AuditManager.AuditRuleData.HEADER_BYTE_SIZE);
+
+            // Offline multicast helpers fail cleanly
+            assertTrue(manager.subscribeReadLog().isFailure());
+            assertTrue(manager.unsubscribeReadLog().isFailure());
         }
     }
 

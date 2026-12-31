@@ -92,10 +92,51 @@ class NetlinkSystemTest {
     }
 
     @Test
-    @DisplayName("should fail openAll immediately for non-positive taskStatsFamilyId")
+    @DisplayName("should fail openAll and builder cleanly for invalid configurations")
     void shouldRejectInvalidTaskStatsFamilyIdUpfront() {
         assertTrue(NetlinkSystem.openAll((short) 0).isFailure());
         assertTrue(NetlinkSystem.openAll((short) -5).isFailure());
+        assertTrue(NetlinkSystem.builder().open().isFailure());
+        assertTrue(NetlinkSystem.builder().withTaskStats((short) 0).open().isFailure());
+    }
+
+    @Test
+    @DisplayName("should expose extended Generic Netlink managers and close cleanly")
+    void shouldExposeExtendedManagersAndCloseCleanly() throws Exception {
+        RouteManager routeManager = newWithNullSocket(RouteManager.class);
+        NftablesManager nftablesManager = newWithNullSocket(NftablesManager.class);
+        GenlFamilySpec ethSpec = new GenlFamilySpec("ethtool", (short) 24, (byte) 1, Map.of("monitor", 2));
+        GenlFamilySpec psSpec = new GenlFamilySpec("psample", (short) 28, (byte) 1, Map.of("packets", 1));
+        GenlFamilySpec ovsSpec = new GenlFamilySpec("ovs_flow", (short) 31, (byte) 1, Map.of("ovs_flow", 5));
+
+        Constructor<GenericNetlinkManager> genlCtor =
+            GenericNetlinkManager.class.getDeclaredConstructor(GenlFamilySpec.class, NetlinkSocket.class);
+        genlCtor.setAccessible(true);
+
+        var ethCtor = com.network.netlink.facade.networking.EthtoolManager.class
+            .getDeclaredConstructor(GenericNetlinkManager.class);
+        ethCtor.setAccessible(true);
+        var ethtool = ethCtor.newInstance(genlCtor.newInstance(ethSpec, null));
+
+        var psCtor = com.network.netlink.facade.networking.PsampleManager.class
+            .getDeclaredConstructor(GenericNetlinkManager.class);
+        psCtor.setAccessible(true);
+        var psample = psCtor.newInstance(genlCtor.newInstance(psSpec, null));
+
+        var ovsCtor = com.network.netlink.facade.networking.OpenVSwitchManager.class
+            .getDeclaredConstructor(GenericNetlinkManager.class);
+        ovsCtor.setAccessible(true);
+        var ovs = ovsCtor.newInstance(genlCtor.newInstance(ovsSpec, null));
+
+        try (NetlinkSystem sys = new NetlinkSystem(routeManager, nftablesManager, ethtool, psample, ovs, null, null)) {
+            assertSame(routeManager, sys.routes());
+            assertSame(nftablesManager, sys.nftables());
+            assertSame(ethtool, sys.ethtool());
+            assertSame(psample, sys.psample());
+            assertSame(ovs, sys.openVSwitch());
+            assertNull(sys.genlController());
+            assertNull(sys.system());
+        }
     }
 
     @Test

@@ -57,19 +57,27 @@ class TaskStatsManagerTest {
     }
 
     @Test
-    @DisplayName("should parse CpuDelayStats and reject undersized or null segments")
-    void shouldParseCpuDelayStats() {
+    @DisplayName("should parse CpuDelayStats from 64-bit struct taskstats offsets and unwrap AGGR_PID/TGID")
+    void shouldParseCpuDelayStats() throws Exception {
         assertTrue(TaskStatsManager.CpuDelayStats.fromSegment(null).isFailure());
         assertTrue(TaskStatsManager.CpuDelayStats.fromSegment(MemorySegment.NULL).isFailure());
 
-        try (Arena arena = Arena.ofConfined()) {
-            assertTrue(TaskStatsManager.CpuDelayStats.fromSegment(arena.allocate(24)).isFailure());
+        try (TaskStatsManager manager = newOfflineManager((short) 27);
+             Arena arena = Arena.ofConfined()) {
+            assertTrue(TaskStatsManager.CpuDelayStats.fromSegment(arena.allocate(64)).isFailure());
 
-            MemorySegment seg = arena.allocate(32, 8);
-            seg.set(ValueLayout.JAVA_LONG, 0, 4L);
-            seg.set(ValueLayout.JAVA_LONG, 8, 1_000_000L);
-            seg.set(ValueLayout.JAVA_LONG, 16, 800_000L);
-            seg.set(ValueLayout.JAVA_LONG, 24, 25_000L);
+            byte[] rawStats = new byte[(int) TaskStatsManager.TASKSTATS_MIN_BYTES];
+            MemorySegment seg = MemorySegment.ofArray(rawStats);
+            seg.set(ValueLayout.JAVA_SHORT_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_VERSION, (short) 12);
+            seg.set(ValueLayout.JAVA_INT_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_AC_EXITCODE, 0);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_CPU_COUNT, 4L);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_CPU_DELAY_TOTAL, 25_000L);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_BLKIO_COUNT, 9L);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_BLKIO_DELAY_TOTAL, 50_000L);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_SWAPIN_COUNT, 2L);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_SWAPIN_DELAY_TOTAL, 10_000L);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_CPU_RUN_REAL_TOTAL, 1_000_000L);
+            seg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_CPU_RUN_VIRTUAL_TOTAL, 800_000L);
 
             Result<TaskStatsManager.CpuDelayStats, String> res =
                 TaskStatsManager.CpuDelayStats.fromSegment(seg);
@@ -79,6 +87,95 @@ class TaskStatsManagerTest {
             assertEquals(1_000_000L, stats.cpuRunRealTotalNs());
             assertEquals(800_000L, stats.cpuRunVirtualTotalNs());
             assertEquals(25_000L, stats.cpuDelayTotalNs());
+
+            // Unwrap nested TASKSTATS_TYPE_AGGR_PID and TASKSTATS_TYPE_AGGR_TGID reply
+            MemorySegment aggrReply = NetlinkMessageBuilder.create((short) 27)
+                .genericHeader(TaskStatsManager.TASKSTATS_CMD_NEW, (byte) 1, (short) 0)
+                .attrNested(TaskStatsManager.TASKSTATS_TYPE_AGGR_PID, aggr -> aggr
+                    .attrInt(TaskStatsManager.TASKSTATS_TYPE_PID, 4242)
+                    .attrBytes(TaskStatsManager.TASKSTATS_TYPE_STATS, rawStats))
+                .attrNested(TaskStatsManager.TASKSTATS_TYPE_AGGR_TGID, aggr -> aggr
+                    .attrInt(TaskStatsManager.TASKSTATS_TYPE_TGID, 9001)
+                    .attrBytes(TaskStatsManager.TASKSTATS_TYPE_STATS, rawStats))
+                .build(arena)
+                .getOrThrow();
+
+            List<TaskStatsManager.TaskStatsEntry> entries =
+                manager.parseAggregatedStats(aggrReply, aggrReply.byteSize()).getOrThrow();
+            assertEquals(2, entries.size());
+            assertEquals(4242, entries.get(0).id());
+            assertEquals(false, entries.get(0).isTgid());
+            assertEquals((short) 12, entries.get(0).version());
+            assertEquals(9L, entries.get(0).blkioCount());
+            assertEquals(25_000L, entries.get(0).cpuDelayStats().cpuDelayTotalNs());
+            assertEquals(9001, entries.get(1).id());
+            assertEquals(true, entries.get(1).isTgid());
+
+            // CPU mask registration/deregistration request builders
+            assertTrue(manager.buildRegisterCpuMaskRequest("0-3", arena).isSuccess());
+            assertTrue(manager.buildDeregisterCpuMaskRequest("0-3", arena).isSuccess());
+            assertTrue(manager.buildRegisterCpuMaskRequest(" ", arena).isFailure());
+
+            // Extended v8+ 328-byte struct taskstats decoding
+            byte[] extRaw = new byte[(int) TaskStatsManager.TASKSTATS_EXTENDED_MIN_BYTES];
+            System.arraycopy(rawStats, 0, extRaw, 0, rawStats.length);
+            MemorySegment extSeg = MemorySegment.ofArray(extRaw);
+            byte[] comm = "java".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            MemorySegment.copy(comm, 0, extSeg, ValueLayout.JAVA_BYTE, TaskStatsManager.TASKSTATS_OFFSET_AC_COMM, comm.length);
+            extSeg.set(ValueLayout.JAVA_INT_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_AC_UID, 1000);
+            extSeg.set(ValueLayout.JAVA_INT_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_AC_GID, 1000);
+            extSeg.set(ValueLayout.JAVA_INT_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_AC_PID, 4242);
+            extSeg.set(ValueLayout.JAVA_INT_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_AC_PPID, 1);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_AC_UTIME, 500_000L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_AC_STIME, 120_000L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_HIWATER_RSS, 65536L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_READ_BYTES, 1_048_576L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_WRITE_BYTES, 524_288L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_NVCSW, 300L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_NIVCSW, 45L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_FREEPAGES_COUNT, 7L);
+            extSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, TaskStatsManager.TASKSTATS_OFFSET_FREEPAGES_DELAY_TOTAL, 9000L);
+
+            MemorySegment extReply = NetlinkMessageBuilder.create((short) 27)
+                .genericHeader(TaskStatsManager.TASKSTATS_CMD_NEW, (byte) 1, (short) 0)
+                .attrNested(TaskStatsManager.TASKSTATS_TYPE_AGGR_PID, aggr -> aggr
+                    .attrInt(TaskStatsManager.TASKSTATS_TYPE_PID, 4242)
+                    .attrBytes(TaskStatsManager.TASKSTATS_TYPE_STATS, extRaw))
+                .build(arena).getOrThrow();
+            var extEntries = manager.parseExtendedAggregatedStats(extReply, extReply.byteSize()).getOrThrow();
+            assertEquals(1, extEntries.size());
+            var ext = extEntries.getFirst().extended();
+            assertEquals("java", ext.comm());
+            assertEquals(1000, ext.uid());
+            assertEquals(4242, ext.pid());
+            assertEquals(500_000L, ext.userTimeUs());
+            assertEquals(65536L, ext.hiwaterRssKb());
+            assertEquals(1_048_576L, ext.readBytes());
+            assertEquals(300L, ext.voluntaryCtxSwitches());
+            assertEquals(7L, ext.freepagesCount());
+
+            // CGROUPSTATS request & reply decode
+            assertTrue(manager.buildCgroupStatsRequest(-1, arena).isFailure());
+            MemorySegment cgReq = manager.buildCgroupStatsRequest(12, arena).getOrThrow();
+            var cgParsed = manager.parseStatsStream(cgReq, cgReq.byteSize()).getOrThrow().getFirst();
+            assertEquals(TaskStatsManager.CGROUPSTATS_CMD_GET, (byte) NetlinkLayouts.GENL_CMD.get(cgParsed.payload()));
+
+            byte[] cgBytes = new byte[TaskStatsManager.CGROUPSTATS_BYTE_SIZE];
+            MemorySegment cgSeg = MemorySegment.ofArray(cgBytes);
+            cgSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, 0L, 10L);
+            cgSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, 8L, 2L);
+            cgSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, 16L, 0L);
+            cgSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, 24L, 1L);
+            cgSeg.set(ValueLayout.JAVA_LONG_UNALIGNED, 32L, 3L);
+            MemorySegment cgReply = NetlinkMessageBuilder.create((short) 27)
+                .genericHeader(TaskStatsManager.CGROUPSTATS_CMD_NEW, (byte) 1, (short) 0)
+                .attrBytes(TaskStatsManager.CGROUPSTATS_TYPE_CGROUP_STATS, cgBytes)
+                .build(arena).getOrThrow();
+            var cgStats = manager.parseCgroupStats(cgReply, cgReply.byteSize()).getOrThrow();
+            assertEquals(10L, cgStats.nrSleeping());
+            assertEquals(2L, cgStats.nrRunning());
+            assertEquals(1L, cgStats.nrUninterruptible());
+            assertEquals(3L, cgStats.nrIoWait());
         }
     }
 

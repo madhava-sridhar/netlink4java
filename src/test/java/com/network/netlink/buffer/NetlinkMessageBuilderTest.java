@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
@@ -135,7 +136,55 @@ class NetlinkMessageBuilderTest {
             assertEquals(20L, msg.byteSize());
             assertEquals((byte) 2, msg.get(ValueLayout.JAVA_BYTE, 16));
             assertEquals(NetlinkLayouts.NFNETLINK_V0, msg.get(ValueLayout.JAVA_BYTE, 17));
-            assertEquals((short) 5, msg.get(ValueLayout.JAVA_SHORT, 18));
+            assertEquals((short) 5, msg.get(ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN), 18));
+        }
+    }
+
+    @Test
+    @DisplayName("should build nested TLV attributes (NLA_F_NESTED), big-endian scalars, and concat batches")
+    void shouldBuildNestedAttributesAndBatches() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment msg = NetlinkMessageBuilder.create((short) 16)
+                .flags(NetlinkLayouts.NLM_F_REQUEST)
+                .sequence(1)
+                .attrBeInt((short) 2, 0x01020304)
+                .attrBeLong((short) 3, 0x1122334455667788L)
+                .attrByte((short) 4, (byte) 0x7F)
+                .attrFlag((short) 5)
+                .attrNested((short) 10, outer -> outer
+                    .attrString((short) 1, "eth0")
+                    .attrNested((short) 2, inner -> inner
+                        .attrBeInt((short) 1, -100)
+                        .attrLong((short) 2, 999_999_999L)))
+                .build(arena)
+                .getOrThrow();
+
+            var parsed = NetlinkMessageParser.parseMessages(msg, msg.byteSize()).getOrThrow().getFirst();
+            var attrs = NetlinkMessageParser.parseAttributes(parsed.payload()).getOrThrow();
+            assertEquals(5, attrs.size());
+            assertEquals(0x01020304, attrs.get(0).asBeInt());
+            assertEquals(0x1122334455667788L, attrs.get(1).asBeLong());
+            assertEquals((byte) 0x7F, attrs.get(2).asByte());
+            assertEquals(0L, attrs.get(3).value().byteSize());
+
+            var nestedAttr = attrs.get(4);
+            assertTrue(nestedAttr.isNested());
+            assertEquals((short) 10, nestedAttr.maskedType());
+            var outerChildren = nestedAttr.parseNested().getOrThrow();
+            assertEquals(2, outerChildren.size());
+            assertEquals("eth0", outerChildren.get(0).asCString());
+            assertTrue(outerChildren.get(1).isNested());
+            var innerChildren = outerChildren.get(1).parseNested().getOrThrow();
+            assertEquals(-100, innerChildren.get(0).asBeInt());
+            assertEquals(999_999_999L, innerChildren.get(1).asLong());
+
+            // Test multi-message concat
+            MemorySegment m2 = NetlinkMessageBuilder.create((short) 17).sequence(2).build(arena).getOrThrow();
+            MemorySegment batch = NetlinkMessageBuilder.concat(arena, List.of(msg, m2)).getOrThrow();
+            var batchParsed = NetlinkMessageParser.parseMessages(batch, batch.byteSize()).getOrThrow();
+            assertEquals(2, batchParsed.size());
+            assertEquals((short) 16, batchParsed.get(0).type());
+            assertEquals((short) 17, batchParsed.get(1).type());
         }
     }
 

@@ -29,10 +29,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RtNetlinkHeaderTest {
 
     @Test
-    @DisplayName("should verify struct ifinfomsg and ifaddrmsg layout sizes")
+    @DisplayName("should verify struct ifinfomsg, ifaddrmsg, rtmsg, ndmsg, fib_rule_hdr, and tcmsg layout sizes")
     void shouldVerifyLayoutSizes() {
         assertEquals(16L, RtNetlinkHeader.IFINFO_LAYOUT.byteSize());
         assertEquals(8L, RtNetlinkHeader.IFADDR_LAYOUT.byteSize());
+        assertEquals(12L, RtNetlinkHeader.RTMSG_LAYOUT.byteSize());
+        assertEquals(12L, RtNetlinkHeader.NDMSG_LAYOUT.byteSize());
+        assertEquals(12L, RtNetlinkHeader.FIB_RULE_LAYOUT.byteSize());
+        assertEquals(20L, RtNetlinkHeader.TCMSG_LAYOUT.byteSize());
     }
 
     @Test
@@ -91,6 +95,88 @@ class RtNetlinkHeaderTest {
             assertEquals((byte) 0x80, header.flags());
             assertEquals((byte) 254, header.scope());
             assertEquals(5, header.index());
+        }
+    }
+
+    @Test
+    @DisplayName("should round-trip struct rtmsg header")
+    void shouldRoundTripRouteHeader() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment seg = RtNetlinkHeader.routeToSegment(
+                arena,
+                RtNetlinkHeader.AF_INET,
+                (byte) 24,
+                (byte) 0,
+                (byte) 0,
+                RtNetlinkHeader.RT_TABLE_MAIN,
+                RtNetlinkHeader.RTPROT_STATIC,
+                RtNetlinkHeader.RT_SCOPE_UNIVERSE,
+                RtNetlinkHeader.RTN_UNICAST,
+                0x10
+            ).getOrThrow();
+            assertEquals(12L, seg.byteSize());
+
+            RtNetlinkHeader.RouteHeader header = RtNetlinkHeader.routeFromSegment(seg).getOrThrow();
+            assertEquals(RtNetlinkHeader.AF_INET, header.family());
+            assertEquals((byte) 24, header.dstLen());
+            assertEquals(RtNetlinkHeader.RT_TABLE_MAIN, header.table());
+            assertEquals(RtNetlinkHeader.RTPROT_STATIC, header.protocol());
+            assertEquals(RtNetlinkHeader.RT_SCOPE_UNIVERSE, header.scope());
+            assertEquals(RtNetlinkHeader.RTN_UNICAST, header.type());
+            assertEquals(0x10, header.flags());
+
+            assertTrue(RtNetlinkHeader.routeToSegment(null, (byte) 2, (byte) 0, (byte) 0, (byte) 0,
+                (byte) 0, (byte) 0, (byte) 0, (byte) 0, 0).isFailure());
+            assertTrue(RtNetlinkHeader.routeFromSegment(arena.allocate(11)).isFailure());
+        }
+    }
+
+    @Test
+    @DisplayName("should round-trip ndmsg, fib_rule_hdr, and tcmsg headers")
+    void shouldRoundTripNeighborFibRuleAndTcHeaders() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment ndSeg = RtNetlinkHeader.neighborToSegment(
+                arena, RtNetlinkHeader.AF_INET, 4, RtNetlinkHeader.NUD_PERMANENT, (byte) 0x02, RtNetlinkHeader.RTN_UNICAST
+            ).getOrThrow();
+            assertEquals(12L, ndSeg.byteSize());
+            RtNetlinkHeader.NeighborHeader nd = RtNetlinkHeader.neighborFromSegment(ndSeg).getOrThrow();
+            assertEquals(RtNetlinkHeader.AF_INET, nd.family());
+            assertEquals(4, nd.ifIndex());
+            assertEquals(RtNetlinkHeader.NUD_PERMANENT, nd.state());
+            assertEquals((byte) 0x02, nd.flags());
+            assertEquals(RtNetlinkHeader.RTN_UNICAST, nd.type());
+
+            MemorySegment fibSeg = RtNetlinkHeader.fibRuleToSegment(
+                arena, RtNetlinkHeader.AF_INET6, (byte) 64, (byte) 48, (byte) 0,
+                RtNetlinkHeader.RT_TABLE_MAIN, RtNetlinkHeader.FR_ACT_TO_TBL, 0x04
+            ).getOrThrow();
+            assertEquals(12L, fibSeg.byteSize());
+            RtNetlinkHeader.FibRuleHeader fib = RtNetlinkHeader.fibRuleFromSegment(fibSeg).getOrThrow();
+            assertEquals(RtNetlinkHeader.AF_INET6, fib.family());
+            assertEquals((byte) 64, fib.dstLen());
+            assertEquals((byte) 48, fib.srcLen());
+            assertEquals(RtNetlinkHeader.RT_TABLE_MAIN, fib.table());
+            assertEquals(RtNetlinkHeader.FR_ACT_TO_TBL, fib.action());
+            assertEquals(0x04, fib.flags());
+
+            int handle = RtNetlinkHeader.tcMakeHandle(1, 0);
+            assertEquals(0x00010000, handle);
+            int info = RtNetlinkHeader.tcMakeInfo(100, (short) 0x0800);
+            assertEquals(100, info >>> 16);
+
+            MemorySegment tcSeg = RtNetlinkHeader.tcToSegment(
+                arena, RtNetlinkHeader.AF_UNSPEC, 3, handle, RtNetlinkHeader.TC_H_ROOT, info
+            ).getOrThrow();
+            assertEquals(20L, tcSeg.byteSize());
+            RtNetlinkHeader.TcHeader tc = RtNetlinkHeader.tcFromSegment(tcSeg).getOrThrow();
+            assertEquals(3, tc.ifIndex());
+            assertEquals(handle, tc.handle());
+            assertEquals(RtNetlinkHeader.TC_H_ROOT, tc.parent());
+            assertEquals(info, tc.info());
+
+            assertTrue(RtNetlinkHeader.neighborFromSegment(arena.allocate(11)).isFailure());
+            assertTrue(RtNetlinkHeader.fibRuleFromSegment(arena.allocate(11)).isFailure());
+            assertTrue(RtNetlinkHeader.tcFromSegment(arena.allocate(19)).isFailure());
         }
     }
 

@@ -62,6 +62,8 @@ class UeventManagerTest {
             assertEquals("net", uevent.subsystem());
             assertEquals("veth0", uevent.devName());
             assertEquals("1042", uevent.properties().get("SEQNUM"));
+            assertEquals("1042", uevent.seqNum());
+            assertEquals("veth0", uevent.property("DEVNAME"));
 
             // Streaming zero-map property visitor with early stop
             var foundAction = new String[1];
@@ -116,6 +118,51 @@ class UeventManagerTest {
             assertTrue(UeventManager.Uevent.fromSegment(seg, -1).isFailure());
             assertTrue(UeventManager.Uevent.fromSegment(seg, 17).isFailure());
         }
+    }
+
+    @Test
+    @DisplayName("should parse systemd-udevd libudev-framed monitor datagrams")
+    void shouldParseLibudevFramedUevent() {
+        byte[] propsBytes = String.join("\0",
+            "ACTION=add",
+            "DEVPATH=/devices/pci0000:00/nvme0",
+            "SUBSYSTEM=block",
+            "DEVNAME=nvme0n1",
+            "DEVTYPE=disk",
+            "DRIVER=nvme",
+            "MAJOR=259",
+            "MINOR=0",
+            "SEQNUM=5555"
+        ).getBytes(StandardCharsets.UTF_8);
+
+        byte[] frame = new byte[40 + propsBytes.length];
+        byte[] prefix = "libudev\0".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(prefix, 0, frame, 0, prefix.length);
+        MemorySegment frameSeg = MemorySegment.ofArray(frame);
+        frameSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 12, 40);
+        frameSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 16, 40);
+        frameSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 20, propsBytes.length);
+        System.arraycopy(propsBytes, 0, frame, 40, propsBytes.length);
+
+        UeventManager.Uevent uevent = UeventManager.Uevent.fromBytes(frame).getOrThrow();
+        assertEquals("libudev", uevent.rawHeader());
+        assertEquals("add", uevent.action());
+        assertEquals("block", uevent.subsystem());
+        assertEquals("nvme0n1", uevent.devName());
+        assertEquals("disk", uevent.devType());
+        assertEquals("nvme", uevent.driver());
+        assertEquals("259", uevent.major());
+        assertEquals("0", uevent.minor());
+        assertEquals("5555", uevent.seqNum());
+
+        // Off-heap visitor skips binary libudev header and visits properties directly
+        var seen = new java.util.LinkedHashMap<String, String>();
+        assertTrue(UeventManager.Uevent.forEachProperty(frameSeg, frame.length, (k, v) -> {
+            seen.put(k, v);
+            return true;
+        }).isSuccess());
+        assertEquals("nvme0n1", seen.get("DEVNAME"));
+        assertEquals("disk", seen.get("DEVTYPE"));
     }
 
     @Test
