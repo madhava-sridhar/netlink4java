@@ -24,6 +24,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.ArrayDeque;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
@@ -39,6 +40,12 @@ public final class GenlController implements AutoCloseable {
     public static final byte CTRL_CMD_GETFAMILY = 3;
     public static final short CTRL_ATTR_FAMILY_ID = 1;
     public static final short CTRL_ATTR_FAMILY_NAME = 2;
+    public static final short CTRL_ATTR_VERSION = 3;
+    public static final short CTRL_ATTR_MCAST_GROUPS = 7;
+
+    // Nested attributes inside each CTRL_ATTR_MCAST_GROUPS entry (<linux/genetlink.h>)
+    public static final short CTRL_ATTR_MCAST_GRP_NAME = 1;
+    public static final short CTRL_ATTR_MCAST_GRP_ID = 2;
 
     public static final short NLM_F_REQUEST = GenericNetlinkManager.NLM_F_REQUEST;
     public static final short NLM_F_ACK = GenericNetlinkManager.NLM_F_ACK;
@@ -76,7 +83,43 @@ public final class GenlController implements AutoCloseable {
         );
     }
 
+    /**
+     * Parses a {@code CTRL_CMD_GETFAMILY} controller reply for {@code familyName} and returns
+     * only the resolved numeric family ID ({@link #CTRL_ATTR_FAMILY_ID}).
+     *
+     * <p>Use {@link #parseFamilySpecResponse(String, MemorySegment, long)} when you also need
+     * the family's interface version and multicast-group map ({@link #CTRL_ATTR_MCAST_GROUPS}).
+     *
+     * @param familyName requested Generic Netlink family name
+     * @param buffer     received Netlink reply buffer
+     * @param bytesRead  number of valid bytes in {@code buffer}
+     * @return resolved positive family ID, or a failure description
+     */
     public Result<Short, String> parseFamilyIdResponse(
+        String familyName,
+        MemorySegment buffer,
+        long bytesRead
+    ) {
+        return parseFamilySpecResponse(familyName, buffer, bytesRead).map(GenlFamilySpec::familyId);
+    }
+
+    /**
+     * Parses a {@code CTRL_CMD_GETFAMILY} controller reply for {@code familyName} into a
+     * {@link GenlFamilySpec}, extracting {@link #CTRL_ATTR_FAMILY_ID}, optional
+     * {@link #CTRL_ATTR_VERSION} (defaulting to {@code 1}), and the nested
+     * {@link #CTRL_ATTR_MCAST_GROUPS} name-to-ID map.
+     *
+     * <p>Each Generic Netlink family requires its own {@code CTRL_CMD_GETFAMILY} lookup.
+     * The parsed multicast-group map contains only the groups advertised by the running kernel
+     * in that controller response and is <b>not exhaustive</b> across kernel versions, loaded
+     * modules, or other families.
+     *
+     * @param familyName requested Generic Netlink family name
+     * @param buffer     received Netlink reply buffer
+     * @param bytesRead  number of valid bytes in {@code buffer}
+     * @return resolved {@link GenlFamilySpec}, or a failure description
+     */
+    public Result<GenlFamilySpec, String> parseFamilySpecResponse(
         String familyName,
         MemorySegment buffer,
         long bytesRead
@@ -85,8 +128,9 @@ public final class GenlController implements AutoCloseable {
             return Result.failure("Generic Netlink family name must not be blank");
         }
 
+        String trimmedName = familyName.trim();
         final var outcome = new Object() {
-            Result<Short, String> value;
+            Result<GenlFamilySpec, String> value;
         };
         long genlHdrSize = NetlinkLayouts.GENL_HDRLEN;
 
@@ -105,19 +149,32 @@ public final class GenlController implements AutoCloseable {
                     return true;
                 }
 
+                final var fields = new Object() {
+                    short familyId = -1;
+                    boolean sawFamilyId = false;
+                    byte version = 1;
+                    final Map<String, Integer> mcastGroups = new LinkedHashMap<>();
+                    String error = null;
+                };
+
                 MemorySegment attrSlice = payload.asSlice(genlHdrSize, payload.byteSize() - genlHdrSize);
-                Result<Void, String> attrScan = NetlinkMessageParser.forEachAttribute(attrSlice, (attrType, val) -> {
+                Result<Void, String> attrScan = NetlinkMessageParser.forEachAttribute(attrSlice, (rawAttrType, val) -> {
+                    int attrType = Short.toUnsignedInt(rawAttrType) & NetlinkLayouts.NLA_TYPE_MASK;
                     if (attrType == CTRL_ATTR_FAMILY_ID && val.byteSize() >= Short.BYTES) {
-                        short familyId = val.get(ValueLayout.JAVA_SHORT_UNALIGNED, 0L);
-                        if (familyId <= 0) {
-                            outcome.value = Result.failure(
-                                "Invalid resolved family ID (" + familyId + ") for '" + familyName + "'"
-                            );
-                        } else {
-                            putCachedFamily(familyName.trim(), familyId);
-                            outcome.value = Result.success(familyId);
+                        fields.familyId = val.get(ValueLayout.JAVA_SHORT_UNALIGNED, 0L);
+                        fields.sawFamilyId = true;
+                    } else if (attrType == CTRL_ATTR_VERSION) {
+                        if (val.byteSize() >= Integer.BYTES) {
+                            fields.version = (byte) val.get(ValueLayout.JAVA_INT_UNALIGNED, 0L);
+                        } else if (val.byteSize() >= Byte.BYTES) {
+                            fields.version = val.get(ValueLayout.JAVA_BYTE, 0L);
                         }
-                        return false;
+                    } else if (attrType == CTRL_ATTR_MCAST_GROUPS && val != null && !val.equals(MemorySegment.NULL)) {
+                        Result<Void, String> mcastRes = parseMcastGroups(val, fields.mcastGroups);
+                        if (mcastRes instanceof Result.Failure<Void, String>(var mcastErr)) {
+                            fields.error = mcastErr;
+                            return false;
+                        }
                     }
                     return true;
                 });
@@ -126,7 +183,24 @@ public final class GenlController implements AutoCloseable {
                     outcome.value = Result.failure("Failed to parse controller attributes: " + attrErr);
                     return false;
                 }
-                return outcome.value == null;
+                if (fields.error != null) {
+                    outcome.value = Result.failure("Failed to parse controller multicast groups: " + fields.error);
+                    return false;
+                }
+                if (fields.sawFamilyId) {
+                    if (fields.familyId <= 0) {
+                        outcome.value = Result.failure(
+                            "Invalid resolved family ID (" + fields.familyId + ") for '" + familyName + "'"
+                        );
+                    } else {
+                        putCachedFamily(trimmedName, fields.familyId);
+                        outcome.value = Result.success(
+                            new GenlFamilySpec(trimmedName, fields.familyId, fields.version, fields.mcastGroups)
+                        );
+                    }
+                    return false;
+                }
+                return true;
             }
         );
 
@@ -137,6 +211,50 @@ public final class GenlController implements AutoCloseable {
             return outcome.value;
         }
         return Result.failure("CTRL_ATTR_FAMILY_ID not found for family '" + familyName + "'");
+    }
+
+    private static Result<Void, String> parseMcastGroups(
+        MemorySegment groupsSegment,
+        Map<String, Integer> destination
+    ) {
+        final var nestedError = new Object() {
+            String message;
+        };
+
+        Result<Void, String> outerRes = NetlinkMessageParser.forEachAttribute(groupsSegment, (indexType, entrySlice) -> {
+            if (entrySlice == null || entrySlice.equals(MemorySegment.NULL) || entrySlice.byteSize() == 0L) {
+                return true;
+            }
+            final var entry = new Object() {
+                String name;
+                Integer id;
+            };
+            Result<Void, String> innerRes = NetlinkMessageParser.forEachAttribute(entrySlice, (rawFieldType, fieldVal) -> {
+                int fieldType = Short.toUnsignedInt(rawFieldType) & NetlinkLayouts.NLA_TYPE_MASK;
+                if (fieldType == CTRL_ATTR_MCAST_GRP_NAME && fieldVal != null && !fieldVal.equals(MemorySegment.NULL)) {
+                    entry.name = new NetlinkMessageParser.TlvAttribute(rawFieldType, fieldVal).asCString();
+                } else if (fieldType == CTRL_ATTR_MCAST_GRP_ID && fieldVal != null && fieldVal.byteSize() >= Integer.BYTES) {
+                    entry.id = fieldVal.get(ValueLayout.JAVA_INT_UNALIGNED, 0L);
+                }
+                return true;
+            });
+            if (innerRes instanceof Result.Failure<Void, String>(var err)) {
+                nestedError.message = err;
+                return false;
+            }
+            if (entry.name != null && !entry.name.isBlank() && entry.id != null && entry.id >= 0) {
+                destination.put(entry.name, entry.id);
+            }
+            return true;
+        });
+
+        if (outerRes instanceof Result.Failure<Void, String>(var err)) {
+            return Result.failure(err);
+        }
+        if (nestedError.message != null) {
+            return Result.failure(nestedError.message);
+        }
+        return Result.success(null);
     }
 
     public Result<Short, String> cachedFamilyId(String familyName) {

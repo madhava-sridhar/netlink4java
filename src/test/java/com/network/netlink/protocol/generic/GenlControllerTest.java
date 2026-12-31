@@ -29,6 +29,7 @@ import org.junit.jupiter.api.condition.OS;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -134,6 +135,118 @@ class GenlControllerTest {
 
             // Blank family name
             assertTrue(controller.parseFamilyIdResponse(" ", validResp, validResp.byteSize()).isFailure());
+        }
+    }
+
+    private static byte[] encodeAttr(short type, byte[] payload) {
+        int rawLen = NetlinkLayouts.NLA_HDRLEN + payload.length;
+        int alignedLen = NetlinkLayouts.align4(rawLen);
+        byte[] buf = new byte[alignedLen];
+        MemorySegment seg = MemorySegment.ofArray(buf);
+        seg.set(ValueLayout.JAVA_SHORT_UNALIGNED, NetlinkLayouts.NLA_LEN_OFFSET, (short) rawLen);
+        seg.set(ValueLayout.JAVA_SHORT_UNALIGNED, NetlinkLayouts.NLA_TYPE_OFFSET, type);
+        MemorySegment.copy(payload, 0, seg, ValueLayout.JAVA_BYTE, NetlinkLayouts.NLA_HDRLEN, payload.length);
+        return buf;
+    }
+
+    private static byte[] encodeCStringAttr(short type, String value) {
+        byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+        byte[] nulTerminated = new byte[utf8.length + 1];
+        System.arraycopy(utf8, 0, nulTerminated, 0, utf8.length);
+        return encodeAttr(type, nulTerminated);
+    }
+
+    private static byte[] encodeIntAttr(short type, int value) {
+        byte[] payload = new byte[Integer.BYTES];
+        MemorySegment.ofArray(payload).set(ValueLayout.JAVA_INT_UNALIGNED, 0L, value);
+        return encodeAttr(type, payload);
+    }
+
+    private static byte[] concat(byte[]... arrays) {
+        int total = 0;
+        for (byte[] a : arrays) {
+            total += a.length;
+        }
+        byte[] out = new byte[total];
+        int pos = 0;
+        for (byte[] a : arrays) {
+            System.arraycopy(a, 0, out, pos, a.length);
+            pos += a.length;
+        }
+        return out;
+    }
+
+    @Test
+    @DisplayName("should parse full GenlFamilySpec including version and nested CTRL_ATTR_MCAST_GROUPS")
+    void shouldParseFamilySpecWithMulticastGroups() {
+        try (GenlController controller = newOfflineController();
+             Arena arena = Arena.ofConfined()) {
+
+            byte[] grp1 = encodeAttr(
+                (short) (1 | NetlinkLayouts.NLA_F_NESTED),
+                concat(
+                    encodeCStringAttr(GenlController.CTRL_ATTR_MCAST_GRP_NAME, "packets"),
+                    encodeIntAttr(GenlController.CTRL_ATTR_MCAST_GRP_ID, 7)
+                )
+            );
+            byte[] grp2 = encodeAttr(
+                (short) (2 | NetlinkLayouts.NLA_F_NESTED),
+                concat(
+                    encodeCStringAttr(GenlController.CTRL_ATTR_MCAST_GRP_NAME, "config"),
+                    encodeIntAttr(GenlController.CTRL_ATTR_MCAST_GRP_ID, 8)
+                )
+            );
+            byte[] mcastGroupsPayload = concat(grp1, grp2);
+
+            MemorySegment respWithGroups = NetlinkMessageBuilder.create(GenlController.GENL_ID_CTRL)
+                .sequence(1)
+                .genericHeader((byte) 1, (byte) 1, (short) 0)
+                .attrString(GenlController.CTRL_ATTR_FAMILY_NAME, "psample")
+                .attrShort(GenlController.CTRL_ATTR_FAMILY_ID, (short) 28)
+                .attrInt(GenlController.CTRL_ATTR_VERSION, 2)
+                .attrBytes((short) (GenlController.CTRL_ATTR_MCAST_GROUPS | NetlinkLayouts.NLA_F_NESTED), mcastGroupsPayload)
+                .build(arena)
+                .getOrThrow();
+
+            Result<GenlFamilySpec, String> specRes =
+                controller.parseFamilySpecResponse("psample", respWithGroups, respWithGroups.byteSize());
+            assertTrue(specRes.isSuccess(), () -> "Expected spec parse to succeed: " + specRes);
+
+            GenlFamilySpec spec = specRes.getOrThrow();
+            assertEquals("psample", spec.familyName());
+            assertEquals((short) 28, spec.familyId());
+            assertEquals((byte) 2, spec.version());
+            assertEquals(Map.of("packets", 7, "config", 8), spec.multicastGroups());
+            assertEquals(7, spec.groupId("packets").getOrThrow());
+            assertEquals(8, spec.groupId("config").getOrThrow());
+            assertEquals((short) 28, controller.cachedFamilyId("psample").getOrThrow());
+
+            // Defaults when CTRL_ATTR_VERSION and CTRL_ATTR_MCAST_GROUPS are omitted
+            MemorySegment minimalResp = NetlinkMessageBuilder.create(GenlController.GENL_ID_CTRL)
+                .sequence(2)
+                .genericHeader((byte) 1, (byte) 1, (short) 0)
+                .attrShort(GenlController.CTRL_ATTR_FAMILY_ID, (short) 24)
+                .build(arena)
+                .getOrThrow();
+
+            GenlFamilySpec minimalSpec =
+                controller.parseFamilySpecResponse("ethtool", minimalResp, minimalResp.byteSize()).getOrThrow();
+            assertEquals((short) 24, minimalSpec.familyId());
+            assertEquals((byte) 1, minimalSpec.version());
+            assertTrue(minimalSpec.multicastGroups().isEmpty());
+
+            // Truncated nested multicast group attribute must fail cleanly
+            byte[] truncatedMcast = new byte[] { 20, 0, 1, 0 }; // claims len=20 with only 4 bytes
+            MemorySegment badMcastResp = NetlinkMessageBuilder.create(GenlController.GENL_ID_CTRL)
+                .sequence(3)
+                .genericHeader((byte) 1, (byte) 1, (short) 0)
+                .attrShort(GenlController.CTRL_ATTR_FAMILY_ID, (short) 30)
+                .attrBytes(GenlController.CTRL_ATTR_MCAST_GROUPS, truncatedMcast)
+                .build(arena)
+                .getOrThrow();
+            assertTrue(
+                controller.parseFamilySpecResponse("broken", badMcastResp, badMcastResp.byteSize()).isFailure()
+            );
         }
     }
 

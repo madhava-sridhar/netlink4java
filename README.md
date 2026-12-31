@@ -192,6 +192,26 @@ mvn test -Dgroups=linux
 
 Linux-only tests are annotated with JUnit 5 `@EnabledOnOs(OS.LINUX)` and `@Tag("linux")`.
 
+## Releasing
+
+Stable releases use a two-phase staged workflow (`.github/workflows/publish.yml`) so Maven Central is never published irreversibly before the release commit is verified and tagged on `main`:
+
+1. **Prepare the release commit on `main`** (directly or via a CI-verified PR):
+   - Set `<version>` in `pom.xml` to the release version `X.Y.Z` (e.g. `mvn versions:set -DnewVersion=1.0.0 -DgenerateBackupPoms=false`).
+   - Update `<scm><tag>` in `pom.xml` to `vX.Y.Z` (e.g. `v1.0.0`).
+   - Commit and merge to `main`.
+2. **Stage and tag via GitHub Actions:**
+   - Run **Stage Stable Release to Maven Central** (`workflow_dispatch`) from branch `main` (with `dry_run: false`).
+   - The workflow validates that it is running on `main`, that `pom.xml`'s `<version>` and `<scm><tag>` match `vX.Y.Z`, and that the tag does not already exist.
+   - It runs `mvn clean deploy -P release` with `autoPublish=false` and `waitUntil=validated`, then pushes annotated tag `vX.Y.Z` pointing to that exact `main` commit. If tagging fails, the staged deployment is automatically dropped.
+3. **Manually publish (or drop) in Sonatype Central Portal:**
+   - Open the deployment URL and `deploymentId` logged in the workflow summary (`https://central.sonatype.com/publishing/deployments`).
+   - Verify the staged artifacts and click **Publish** to release `X.Y.Z` permanently to Maven Central.
+   - If you click **Drop** instead, also remove the unpublished git tag: `git push --delete origin vX.Y.Z`.
+4. **Reset `main` for ongoing development:**
+   - Update `<version>` in `pom.xml` to a development `-SNAPSHOT` (e.g. `1.0.1-SNAPSHOT`) and reset `<scm><tag>` to `HEAD`, then commit and push/merge to `main`.
+   - **Nightly snapshot versioning:** `.github/workflows/publish-snapshot.yml` publishes nightly snapshots at 00:00 UTC (when `main` has commits in the last 24 hours) under `<latest-release-tag>-SNAPSHOT` (e.g. `1.0.0-SNAPSHOT` while `v1.0.0` is the latest reachable tag on `main`, falling back to `<pom-version>-SNAPSHOT` before any release tag exists)—not under the bumped `pom.xml` next-version snapshot coordinate.
+
 ## Notes
 
 - Native `sendmsg` and `recvmsg` downcalls are bound in `NetlinkNative`; higher-level send/receive I/O transport helpers can be wired directly over the `MemorySegment` buffers produced by `NetlinkMessageBuilder` and the facade managers.

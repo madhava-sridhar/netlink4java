@@ -492,6 +492,10 @@ public class NetlinkSocket implements AutoCloseable {
         if (recvBufferSize <= 0) {
             return Result.failure("Receive buffer size must be positive: " + recvBufferSize);
         }
+        Result<Void, String> osCheck = NetlinkConstants.requireLinux();
+        if (osCheck instanceof Result.Failure<Void, String>(var osErr)) {
+            return Result.failure(osErr);
+        }
         if (!NetlinkNative.isInitialized()) {
             var initResult = NetlinkNative.init();
             if (!initResult.success()) {

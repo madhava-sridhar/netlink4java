@@ -16,12 +16,14 @@
 
 package com.network.netlink.core;
 
+import com.network.netlink.util.Result;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Modifier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -53,6 +55,41 @@ class NetlinkConstantsTest {
         assertTrue(NetlinkConstants.SO_RCVBUF > 0);
         assertTrue(NetlinkConstants.SOCK_CLOEXEC >= 0);
         assertTrue(NetlinkConstants.SOCK_NONBLOCK >= 0);
+    }
+
+    @Test
+    @DisplayName("should detect Linux vs non-Linux operating systems and report unsupported OS error")
+    void shouldDetectOsAndRequireLinux() {
+        assertTrue(NetlinkConstants.isLinuxOs("Linux"));
+        assertTrue(NetlinkConstants.isLinuxOs("linux"));
+        assertFalse(NetlinkConstants.isLinuxOs("Mac OS X"));
+        assertFalse(NetlinkConstants.isLinuxOs("Windows 11"));
+        assertFalse(NetlinkConstants.isLinuxOs("FreeBSD"));
+        assertFalse(NetlinkConstants.isLinuxOs(""));
+        assertFalse(NetlinkConstants.isLinuxOs(null));
+
+        assertTrue(NetlinkConstants.requireLinux("Linux").isSuccess());
+
+        Result<Void, String> macRes = NetlinkConstants.requireLinux("Mac OS X");
+        assertTrue(macRes.isFailure());
+        if (macRes instanceof Result.Failure<Void, String>(var err)) {
+            assertTrue(err.contains("Linux"), "Expected Linux mention: " + err);
+            assertTrue(err.contains("Mac OS X"), "Expected detected OS name: " + err);
+        }
+
+        Result<Void, String> winRes = NetlinkConstants.requireLinux("Windows 11");
+        assertTrue(winRes.isFailure());
+        if (winRes instanceof Result.Failure<Void, String>(var err)) {
+            assertTrue(err.contains("Windows 11"), "Expected detected OS name: " + err);
+        }
+
+        Result<Void, String> blankRes = NetlinkConstants.requireLinux(" ");
+        assertTrue(blankRes.isFailure());
+        if (blankRes instanceof Result.Failure<Void, String>(var err)) {
+            assertTrue(err.contains("unknown"), "Expected fallback OS name: " + err);
+        }
+
+        assertFalse(NetlinkConstants.currentOsName().isBlank());
     }
 
     @Test

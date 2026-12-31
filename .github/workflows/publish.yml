@@ -1,25 +1,119 @@
-name: Publish to Maven Central
+name: Stage Stable Release to Maven Central
 
 on:
-  release:
-    types: [ published ]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, test, javadoc, and GPG sign without uploading to Maven Central or pushing git tag'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-maven-central-release
+  # Serialize release runs instead of cancelling an active one mid-upload or mid-tag-push,
+  # preventing orphaned Sonatype Central deployments or out-of-sync git tags.
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish to Sonatype Central Portal
+  stage-release:
+    name: Stage Stable Release to Maven Central (Java 25)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        env:
+          GIT_DEFAULT_HASH: sha256
+        with:
+          fetch-depth: 0
 
-      - name: Set up JDK 25
+      - name: Set up JDK 25 and Maven Central credentials
         uses: actions/setup-java@v4
         with:
           java-version: '25'
           distribution: 'temurin'
           cache: 'maven'
+          server-id: central
+          server-username: SONATYPE_CENTRAL_USERNAME
+          server-password: SONATYPE_CENTRAL_PASSWORD
+
+      - name: Validate release branch, POM metadata, and git tag
+        id: validate
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          POM_VERSION=$(mvn --batch-mode --no-transfer-progress help:evaluate -Dexpression=project.version -q -DforceStdout)
+          SCM_TAG=$(mvn --batch-mode --no-transfer-progress help:evaluate -Dexpression=project.scm.tag -q -DforceStdout)
+          EXPECTED_TAG="v${POM_VERSION}"
+
+          echo "Detected pom.xml version: ${POM_VERSION}"
+          echo "Detected pom.xml <scm><tag>: ${SCM_TAG}"
+          echo "Current ref: ${CURRENT_REF}"
+
+          check_tag_exists() {
+            local tag="$1"
+            if git rev-parse --verify --quiet "refs/tags/${tag}" >/dev/null 2>&1; then
+              return 0
+            fi
+            local rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            elif [ "$rc" -eq 2 ]; then
+              return 1
+            else
+              echo "::error::Failed to query remote tags on origin (exit code ${rc})."
+              exit "$rc"
+            fi
+          }
+
+          if [ "$DRY_RUN" != "true" ]; then
+            if [ "$CURRENT_REF" != "refs/heads/main" ]; then
+              echo "::error::Stable releases must be dispatched from branch 'main' (got '${CURRENT_REF}'). Merge the release commit to 'main' first so nightly snapshots detect the tag."
+              exit 1
+            fi
+
+            if [[ ! "$POM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::pom.xml version '${POM_VERSION}' is not a valid stable semantic version (expected X.Y.Z with no -SNAPSHOT). Commit the release version in pom.xml on 'main' before running this workflow."
+              exit 1
+            fi
+
+            if [ "$SCM_TAG" != "$EXPECTED_TAG" ]; then
+              echo "::error::pom.xml <scm><tag> is '${SCM_TAG}', expected '${EXPECTED_TAG}' to match the release tag."
+              exit 1
+            fi
+
+            if check_tag_exists "$EXPECTED_TAG"; then
+              echo "::error::Git tag '${EXPECTED_TAG}' already exists. Refusing to stage a duplicate release."
+              exit 1
+            fi
+          else
+            if [ "$CURRENT_REF" != "refs/heads/main" ]; then
+              echo "::notice::Dry run on '${CURRENT_REF}'. Real releases must be dispatched from 'main'."
+            fi
+
+            if [[ "$POM_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              if [ "$SCM_TAG" != "$EXPECTED_TAG" ]; then
+                echo "::error::pom.xml <scm><tag> is '${SCM_TAG}', expected '${EXPECTED_TAG}' for release version '${POM_VERSION}'."
+                exit 1
+              fi
+              if check_tag_exists "$EXPECTED_TAG"; then
+                echo "::warning::Git tag '${EXPECTED_TAG}' already exists."
+              fi
+            else
+              echo "::notice::Dry run with non-release pom.xml version '${POM_VERSION}'. Real releases require a committed X.Y.Z version and matching <scm><tag> on 'main'."
+            fi
+          fi
+
+          echo "release_version=${POM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${EXPECTED_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Set up GPG signing key
         uses: crazy-max/ghaction-import-gpg@v6
@@ -27,25 +121,221 @@ jobs:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
 
-      - name: Configure Maven settings for Sonatype Central
-        run: |
-          mkdir -p ~/.m2
-          cat << 'EOF' > ~/.m2/settings.xml
-          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"
-                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-                    xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd">
-            <servers>
-              <server>
-                <id>central</id>
-                <username>${env.SONATYPE_CENTRAL_USERNAME}</username>
-                <password>${env.SONATYPE_CENTRAL_PASSWORD}</password>
-              </server>
-            </servers>
-          </settings>
-          EOF
+      - name: Dry run (build, test, javadoc, and GPG sign)
+        if: inputs.dry_run == true
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: mvn --batch-mode --no-transfer-progress clean verify -P release
 
-      - name: Deploy and publish to Central Portal
+      - name: Stage and validate release bundle on Maven Central Portal
+        id: stage
+        if: inputs.dry_run != true
         env:
           SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
           SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
-        run: mvn --batch-mode --no-transfer-progress clean deploy -P release
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+
+          LOG_FILE=$(mktemp)
+          DEPLOYMENT_ID=""
+
+          extract_deployment_id() {
+            if [ -z "$DEPLOYMENT_ID" ] && [ -f "$LOG_FILE" ]; then
+              DEPLOYMENT_ID=$(grep -Eo 'deploymentId: [0-9a-fA-F-]+' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
+              if [ -z "$DEPLOYMENT_ID" ]; then
+                DEPLOYMENT_ID=$(grep -Eo 'Deployment [0-9a-fA-F-]+ has been validated' "$LOG_FILE" | tail -n 1 | awk '{print $2}' || true)
+              fi
+            fi
+          }
+
+          cleanup() {
+            extract_deployment_id
+            if [ -n "$DEPLOYMENT_ID" ]; then
+              echo "deployment_id=${DEPLOYMENT_ID}" >> "$GITHUB_OUTPUT"
+            fi
+            rm -f "$LOG_FILE"
+          }
+
+          trap cleanup EXIT
+          trap 'exit 143' TERM
+          trap 'exit 130' INT
+
+          # pom.xml configures central-publishing-maven-plugin with autoPublish=false and waitUntil=validated
+          MVN_RC=0
+          mvn --batch-mode --no-transfer-progress clean deploy -P release 2>&1 | tee "$LOG_FILE" || MVN_RC=$?
+
+          extract_deployment_id
+
+          if [ "$MVN_RC" -ne 0 ]; then
+            if [ -n "$DEPLOYMENT_ID" ]; then
+              echo "::warning::Maven staging/validation failed (exit code ${MVN_RC}) after uploading deploymentId ${DEPLOYMENT_ID}. Recovery step will inspect and clean up this deployment."
+            fi
+            exit "$MVN_RC"
+          fi
+
+          if [ -z "$DEPLOYMENT_ID" ]; then
+            echo "::error::Unable to extract Sonatype Central deploymentId from Maven output. Check https://central.sonatype.com/publishing/deployments before tagging."
+            exit 1
+          fi
+
+          echo "Staged and validated deploymentId: ${DEPLOYMENT_ID}"
+
+      - name: Create and push release git tag
+        id: tag
+        if: inputs.dry_run != true
+        env:
+          TAG_NAME: ${{ steps.validate.outputs.tag_name }}
+          RELEASE_VERSION: ${{ steps.validate.outputs.release_version }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG_NAME" -m "Release ${RELEASE_VERSION}"
+          git push origin "refs/tags/${TAG_NAME}"
+
+      - name: Reconcile or drop staged deployment on failure/cancellation
+        if: (failure() || cancelled()) && inputs.dry_run != true && steps.stage.outputs.deployment_id != ''
+        env:
+          STAGE_OUTCOME: ${{ steps.stage.outcome }}
+          TAG_NAME: ${{ steps.validate.outputs.tag_name }}
+          RELEASE_VERSION: ${{ steps.validate.outputs.release_version }}
+          COMMIT_SHA: ${{ github.sha }}
+          DEPLOYMENT_ID: ${{ steps.stage.outputs.deployment_id }}
+          SONATYPE_CENTRAL_USERNAME: ${{ secrets.SONATYPE_CENTRAL_USERNAME }}
+          SONATYPE_CENTRAL_PASSWORD: ${{ secrets.SONATYPE_CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Check actual remote tag state before deciding whether to retain or drop the deployment
+          REMOTE_LINES=""
+          LS_RC=0
+          REMOTE_LINES=$(git ls-remote --tags origin "refs/tags/${TAG_NAME}" "refs/tags/${TAG_NAME}^{}" 2>&1) || LS_RC=$?
+
+          if [ "$LS_RC" -ne 0 ]; then
+            echo "::error::Unable to query remote tag '${TAG_NAME}' on origin (exit code ${LS_RC}): ${REMOTE_LINES}. Refusing to blindly delete deployment ${DEPLOYMENT_ID}."
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Manual Reconciliation Required
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Expected Git Tag:** \`${TAG_NAME}\` -> \`${COMMIT_SHA}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Stage Step Outcome:** \`${STAGE_OUTCOME}\`
+          - **Reason:** Failed to query remote tag state on \`origin\`, so deployment \`${DEPLOYMENT_ID}\` was **not** deleted automatically.
+
+          Check whether \`${TAG_NAME}\` exists on \`origin\` and inspect deployment \`${DEPLOYMENT_ID}\` at https://central.sonatype.com/publishing/deployments.
+          EOF
+            exit 1
+          fi
+
+          REMOTE_TAG_COMMIT=""
+          if [ -n "$REMOTE_LINES" ]; then
+            REMOTE_TAG_COMMIT=$(printf '%s\n' "$REMOTE_LINES" | awk -v ref="refs/tags/${TAG_NAME}^{}" '$2 == ref { print $1 }')
+            if [ -z "$REMOTE_TAG_COMMIT" ]; then
+              REMOTE_TAG_COMMIT=$(printf '%s\n' "$REMOTE_LINES" | awk -v ref="refs/tags/${TAG_NAME}" '$2 == ref { print $1 }')
+            fi
+          fi
+
+          if [ "$STAGE_OUTCOME" = "success" ] && [ -n "$REMOTE_TAG_COMMIT" ] && [ "$REMOTE_TAG_COMMIT" = "$COMMIT_SHA" ]; then
+            echo "::notice::Remote tag '${TAG_NAME}' is already present on origin pointing to ${COMMIT_SHA}. Retaining validated Sonatype Central deployment ${DEPLOYMENT_ID}."
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Staged Release Retained (Remote Tag Already Present)
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Git Tag (confirmed on \`origin\`):** \`${TAG_NAME}\` -> \`${COMMIT_SHA}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Central Portal URL:** https://central.sonatype.com/publishing/deployments
+
+          The tag push step did not report success, but \`origin\` already has \`${TAG_NAME}\` pointing to \`${COMMIT_SHA}\`.
+          Validated deployment \`${DEPLOYMENT_ID}\` was **retained** so git and Maven Central remain in sync.
+          You can **Publish** it in the Central Portal, or **Drop** it and delete the tag (\`git push --delete origin ${TAG_NAME}\`).
+          EOF
+            exit 0
+          fi
+
+          AUTH_TOKEN=$(printf '%s:%s' "$SONATYPE_CENTRAL_USERNAME" "$SONATYPE_CENTRAL_PASSWORD" | base64 | tr -d '\n')
+
+          # Query current deployment state for diagnostics (best-effort)
+          DEPLOYMENT_STATE="UNKNOWN"
+          STATUS_BODY=$(curl --silent --show-error --request POST \
+            --header "Authorization: Bearer ${AUTH_TOKEN}" \
+            "https://central.sonatype.com/api/v1/publisher/status?id=${DEPLOYMENT_ID}" 2>/dev/null || true)
+          if [ -n "$STATUS_BODY" ]; then
+            PARSED_STATE=$(printf '%s' "$STATUS_BODY" | jq -r '.deploymentState // empty' 2>/dev/null || true)
+            if [ -n "$PARSED_STATE" ]; then
+              DEPLOYMENT_STATE="$PARSED_STATE"
+            fi
+          fi
+
+          echo "::warning::Releasing step did not complete cleanly (stage=${STAGE_OUTCOME}, remote_tag_commit=${REMOTE_TAG_COMMIT:-absent}, deployment_state=${DEPLOYMENT_STATE}). Attempting to drop untagged Sonatype Central deployment ${DEPLOYMENT_ID}."
+
+          DELETE_RESP_FILE=$(mktemp)
+          trap 'rm -f "$DELETE_RESP_FILE"' EXIT
+
+          HTTP_CODE=$(curl --silent --show-error --output "$DELETE_RESP_FILE" --write-out '%{http_code}' \
+            --request DELETE \
+            --header "Authorization: Bearer ${AUTH_TOKEN}" \
+            "https://central.sonatype.com/api/v1/publisher/deployment/${DEPLOYMENT_ID}" || true)
+
+          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "204" ]; then
+            echo "Successfully dropped untagged deployment ${DEPLOYMENT_ID} (previous state: ${DEPLOYMENT_STATE})."
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Untagged Deployment Cleaned Up
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\` (dropped; previous state: \`${DEPLOYMENT_STATE}\`)
+          - **Stage Step Outcome:** \`${STAGE_OUTCOME}\`
+          EOF
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "::notice::Deployment ${DEPLOYMENT_ID} was already absent on Sonatype Central (HTTP 404)."
+          else
+            RESP_BODY=$(cat "$DELETE_RESP_FILE" 2>/dev/null || true)
+            echo "::error::Failed to automatically drop deployment ${DEPLOYMENT_ID} (HTTP ${HTTP_CODE}, state: ${DEPLOYMENT_STATE}): ${RESP_BODY}. Clean it up manually at https://central.sonatype.com/publishing/deployments"
+            cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Retained Deployment Requires Manual Cleanup
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Last Observed State:** \`${DEPLOYMENT_STATE}\`
+          - **Stage Step Outcome:** \`${STAGE_OUTCOME}\`
+          - **DELETE API HTTP Status:** \`${HTTP_CODE}\`
+          - **Central Portal URL:** https://central.sonatype.com/publishing/deployments
+
+          Note: Deployments still in \`PENDING\` or \`VALIDATING\` cannot be deleted until validation finishes. Once settled, drop deployment \`${DEPLOYMENT_ID}\` in the Central Portal before retrying.
+          EOF
+            exit 1
+          fi
+
+      - name: Print manual publish instructions
+        if: inputs.dry_run != true
+        env:
+          RELEASE_VERSION: ${{ steps.validate.outputs.release_version }}
+          TAG_NAME: ${{ steps.validate.outputs.tag_name }}
+          DEPLOYMENT_ID: ${{ steps.stage.outputs.deployment_id }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          cat <<EOF >> "$GITHUB_STEP_SUMMARY"
+          ## Staged Release Ready for Manual Approval
+
+          - **Version:** \`${RELEASE_VERSION}\`
+          - **Git Tag (pushed on \`main\`):** \`${TAG_NAME}\` -> \`${COMMIT_SHA}\`
+          - **Sonatype Central Deployment ID:** \`${DEPLOYMENT_ID}\`
+          - **Central Portal URL:** https://central.sonatype.com/publishing/deployments
+
+          ### Next Steps
+          1. Open the [Sonatype Central Portal Deployments](https://central.sonatype.com/publishing/deployments) page and verify deployment \`${DEPLOYMENT_ID}\`.
+          2. Click **Publish** to permanently release \`${RELEASE_VERSION}\` to Maven Central, then bump \`pom.xml\` on \`main\` to the next \`-SNAPSHOT\` version and reset \`<scm><tag>HEAD</tag></scm>\`.
+          3. If you decide to **Drop** the staged deployment instead, delete the unpublished git tag so snapshots and future releases stay consistent:
+             \`\`\`bash
+             git push --delete origin ${TAG_NAME}
+             \`\`\`
+          EOF
+
+          echo "================================================================"
+          echo "Staged release ${RELEASE_VERSION} is VALIDATED and awaiting manual approval."
+          echo "Git tag pushed : ${TAG_NAME} (${COMMIT_SHA})"
+          echo "Deployment ID  : ${DEPLOYMENT_ID}"
+          echo "Central Portal : https://central.sonatype.com/publishing/deployments"
+          echo "If you Drop instead of Publish, delete the tag: git push --delete origin ${TAG_NAME}"
+          echo "================================================================"
