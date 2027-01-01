@@ -28,7 +28,30 @@ import java.lang.foreign.MemorySegment;
 import java.util.Map;
 
 /**
- * End-to-end walkthrough of Linux Generic Netlink ({@code NETLINK_GENERIC}, protocol {@code 16}).
+ * Shell-to-Netlink migration walkthrough for Linux Generic Netlink ({@code NETLINK_GENERIC},
+ * protocol {@code 16}) subsystems: {@code genl}, {@code ethtool}, {@code ovs-dpctl}, and
+ * {@code psample}.
+ *
+ * <p>Developers replacing {@link ProcessBuilder} invocations of {@code genl}, {@code ethtool}, or
+ * {@code ovs-dpctl} can map each CLI command directly to its Generic Netlink facade:
+ *
+ * <table>
+ *   <caption>Shell Command to netlink4java Mapping (Generic Netlink)</caption>
+ *   <thead>
+ *     <tr><th>Traditional Shell Command</th><th>netlink4java Equivalent</th></tr>
+ *   </thead>
+ *   <tbody>
+ *     <tr><td>{@code genl ctrl get name ethtool}</td><td>{@link GenlController#buildGetFamilyRequest(String, Arena)} + {@link GenlController#parseFamilySpecResponse(String, MemorySegment, long)}</td></tr>
+ *     <tr><td>{@code ethtool -g eth0} (query ring sizes)</td><td>{@link EthtoolManager#getRings(String, int)} / {@link EthtoolManager#buildRingsGetByDevName(String, Arena)}</td></tr>
+ *     <tr><td>{@code ethtool -G eth0 rx 1024 tx 2048}</td><td>{@link EthtoolManager#setRings(String, Integer, Integer, Integer, Integer, int)}</td></tr>
+ *     <tr><td>{@code ethtool eth0} (link state &amp; speed)</td><td>{@link EthtoolManager#getLinkState(String, int)} &amp; {@link EthtoolManager#getLinkModes(String, int)}</td></tr>
+ *     <tr><td>{@code ethtool -K eth0 rx-gro off}</td><td>{@link EthtoolManager#setFeatures(String, Map, int)}</td></tr>
+ *     <tr><td>{@code ovs-dpctl dump-dps}</td><td>{@link OpenVSwitchManager#listDatapaths(int)} / {@link OpenVSwitchManager#buildDumpDatapaths(Arena)}</td></tr>
+ *     <tr><td>{@code ovs-dpctl dump-flows}</td><td>{@link OpenVSwitchManager#listFlows(int, int)} / {@link OpenVSwitchManager#buildDumpFlows(Arena)}</td></tr>
+ *     <tr><td>{@code ovs-dpctl del-flows}</td><td>{@link OpenVSwitchManager#buildDeleteAllFlows(int, Arena)}</td></tr>
+ *     <tr><td>{@code psample} CLI (subscribe packet samples)</td><td>{@link PsampleManager#subscribePacketSamples()} + {@link PsampleManager#parseSamplePackets(MemorySegment, long)}</td></tr>
+ *   </tbody>
+ * </table>
  *
  * <p>Unlike Classic Netlink subsystems (which have fixed protocol numbers such as
  * {@code NETLINK_ROUTE}), Generic Netlink multiplexes many kernel subsystems over a single
@@ -38,25 +61,6 @@ import java.util.Map;
  * for <b>each</b> Generic Netlink family they want to use, and parse both the family ID and the
  * controller's multicast-group metadata ({@link GenlController#CTRL_ATTR_MCAST_GROUPS}) before
  * opening subsystem managers.
- *
- * <p>This example demonstrates five stages:
- * <ol>
- *   <li><b>Family discovery ({@link GenlController}):</b> Opens a {@code NETLINK_GENERIC} socket
- *       for {@code nlctrl} and builds an off-heap {@code CTRL_CMD_GETFAMILY} request for
- *       {@code "ethtool"}. (In production, repeat this lookup once per target family.)</li>
- *   <li><b>Custom Generic Netlink family ({@link GenericNetlinkManager}):</b> Describes an
- *       arbitrary family via {@link GenlFamilySpec}, opens a bound socket, and builds a custom
- *       command containing a 4-byte aligned string TLV attribute.</li>
- *   <li><b>{@code ethtool} facade ({@link EthtoolManager}):</b> Opens the typed {@code ethtool}
- *       manager and constructs an {@code ETHTOOL_MSG_RINGS_GET} request for interface
- *       {@code "eth0"}.</li>
- *   <li><b>Open vSwitch facade ({@link OpenVSwitchManager}):</b> Opens the {@code ovs_flow}
- *       manager and constructs a multi-part dump request ({@code OVS_FLOW_CMD_GET} with
- *       {@code NLM_F_DUMP}).</li>
- *   <li><b>{@code psample} multicast subscription ({@link PsampleManager}):</b> Opens the
- *       {@code psample} facade and joins its {@code "packets"} multicast group via
- *       {@code setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP)}.</li>
- * </ol>
  *
  * <p><b>Note on placeholder IDs and multicast groups:</b> Steps 2–5 look up illustrative
  * {@link GenlFamilySpec} entries from {@link #EXAMPLE_PLACEHOLDER_FAMILIES} so each manager can
@@ -119,11 +123,17 @@ public final class GenericNetlinkExample {
      */
     public static void main(String[] args) {
         // -----------------------------------------------------------------------------------------
-        // Step 1: Open the Generic Netlink controller ("nlctrl", fixed family ID 16) and build a
-        // CTRL_CMD_GETFAMILY request for the "ethtool" subsystem.
+        // Step 1: Discover a Generic Netlink family ID & multicast groups.
         //
-        // GenlController.open() checks that we are running on Linux, creates a non-blocking
-        // AF_NETLINK / SOCK_RAW / NETLINK_GENERIC socket, and binds it to an auto-assigned port ID.
+        // Before (shelling out):
+        //   genl ctrl get name ethtool
+        //
+        // After (netlink4java):
+        //   Open GenlController ("nlctrl", fixed family ID 16) and build CTRL_CMD_GETFAMILY.
+        //   In production, send `lookupReq` via controller.socket().send(lookupReq), receive the
+        //   reply, and call controller.parseFamilySpecResponse(familyName, buf, bytesRead) once
+        //   per family ("ethtool", "ovs_flow", "psample", etc.) to get both the numeric family ID
+        //   and CTRL_ATTR_MCAST_GROUPS metadata.
         // -----------------------------------------------------------------------------------------
         Result<GenlController, String> ctrlRes = GenlController.open();
         if (ctrlRes instanceof Result.Failure<GenlController, String>(var err)) {
@@ -131,39 +141,18 @@ public final class GenericNetlinkExample {
             return;
         }
 
-        // Arena.ofConfined() owns the off-heap MemorySegments built below and frees them
-        // deterministically when the try-with-resources block exits.
         try (GenlController controller = ctrlRes.getOrThrow();
              Arena arena = Arena.ofConfined()) {
 
-            // Builds an off-heap frame: [nlmsghdr (type=GENL_ID_CTRL=16, NLM_F_REQUEST|NLM_F_ACK)]
-            //                         + [genlmsghdr (cmd=CTRL_CMD_GETFAMILY=3, version=1)]
-            //                         + [nlattr (CTRL_ATTR_FAMILY_NAME=2, "ethtool\0")]
-            //
-            // Each family requires its own CTRL_CMD_GETFAMILY lookup (this request only queries
-            // "ethtool"; "my_custom_genl", "ovs_flow", and "psample" each need separate lookups).
-            // To resolve a family's live ID, version, and multicast-group map against the kernel:
-            //   1. Send `lookupReq` via controller.socket().send(lookupReq).
-            //   2. Receive the kernel reply datagram into a buffer.
-            //   3. Parse the full GenlFamilySpec (including CTRL_ATTR_MCAST_GROUPS metadata) via
-            //      controller.parseFamilySpecResponse(familyName, replyBuf, bytesRead).
-            //      (parseFamilyIdResponse() only returns the numeric family ID, not multicast groups.)
             MemorySegment lookupReq = controller.buildGetFamilyRequest(EthtoolManager.FAMILY_NAME, arena).getOrThrow();
             System.out.println("Built nlctrl GETFAMILY request for 'ethtool': " + lookupReq.byteSize() + " bytes");
 
             // -------------------------------------------------------------------------------------
-            // Step 2: Interact with any custom Generic Netlink family using GenericNetlinkManager.
+            // Step 2: Target any custom Generic Netlink kernel module via GenericNetlinkManager.
             //
-            // Uses an illustrative entry from EXAMPLE_PLACEHOLDER_FAMILIES (non-exhaustive):
-            //   - familyName:      "my_custom_genl"
-            //   - familyId:        42 (placeholder; resolve via nlctrl in production)
-            //   - version:         1  (family protocol version written into genlmsghdr.version)
-            //   - multicastGroups: map of group name -> group ID (parse from CTRL_ATTR_MCAST_GROUPS)
-            //
-            // GenericNetlinkManager.open() opens & binds a dedicated NETLINK_GENERIC socket.
-            // buildCommand() serializes nlmsghdr + genlmsghdr (cmd=1, extraFlags=0) and appends
-            // a NUL-terminated string TLV attribute (attrType=1, value="hello") into `arena`.
-            // The nested try (genl) closes the socket FD as soon as the request buffer is built.
+            // Replaces custom C/Python helper CLIs invoked via ProcessBuilder for in-house kernel
+            // modules exposing a NETLINK_GENERIC family. Uses an illustrative placeholder entry
+            // from EXAMPLE_PLACEHOLDER_FAMILIES (resolve via nlctrl in production).
             // -------------------------------------------------------------------------------------
             GenlFamilySpec customSpec = EXAMPLE_PLACEHOLDER_FAMILIES.get(CUSTOM_FAMILY_NAME);
             Result<MemorySegment, String> customCmd = GenericNetlinkManager.open(customSpec)
@@ -180,31 +169,43 @@ public final class GenericNetlinkExample {
             System.out.println("Custom GenericNetlinkManager command built: " + customCmd.isSuccess());
 
             // -------------------------------------------------------------------------------------
-            // Step 3: Build an ethtool ring-parameter query using EthtoolManager.
+            // Step 3: Query/configure NIC rings & offloads (replaces `ethtool -g` / `ethtool -G`).
             //
-            // Opens a NETLINK_GENERIC socket for "ethtool" using its placeholder spec from
-            // EXAMPLE_PLACEHOLDER_FAMILIES (in production, replace with the GenlFamilySpec parsed
-            // by controller.parseFamilySpecResponse(EthtoolManager.FAMILY_NAME, ...)) and
-            // serializes an ETHTOOL_MSG_RINGS_GET request carrying ETHTOOL_A_HEADER_DEV_NAME="eth0".
-            // The returned MemorySegment is ready to send via ethtool.socket().send(...).
+            // Before (shelling out + parsing multi-line text output):
+            //   ethtool -g eth0
+            //   ethtool -G eth0 rx 1024 tx 2048
+            //   ethtool -K eth0 rx-gro off
+            //
+            // After (netlink4java):
+            //   buildRingsGetByDevName("eth0", arena) / buildRingsSet("eth0", 1024, null, null, 2048, arena)
+            //   (or live synchronous helpers: ethtool.getRings("eth0", 2000),
+            //    ethtool.setRings("eth0", 1024, null, null, 2048, 2000),
+            //    ethtool.setFeatures("eth0", Map.of("rx-gro", false), 2000)).
             // -------------------------------------------------------------------------------------
             GenlFamilySpec ethtoolSpec = EXAMPLE_PLACEHOLDER_FAMILIES.get(EthtoolManager.FAMILY_NAME);
-            Result<MemorySegment, String> ethtoolReq = EthtoolManager.open(
+            Result<MemorySegment, String> ethtoolGetRingsReq = EthtoolManager.open(
                     ethtoolSpec.familyId(), ethtoolSpec.version(), ethtoolSpec.multicastGroups())
                 .flatMap(ethtool -> {
                     try (ethtool) {
+                        // Equivalent to `ethtool -G eth0 rx 1024 tx 2048`:
+                        //   ethtool.buildRingsSet("eth0", 1024, null, null, 2048, arena)
                         return ethtool.buildRingsGetByDevName("eth0", arena);
                     }
                 });
-            System.out.println("Ethtool rings request built: " + ethtoolReq.isSuccess());
+            System.out.println("Ethtool rings request (`ethtool -g eth0`) built: " + ethtoolGetRingsReq.isSuccess());
 
             // -------------------------------------------------------------------------------------
-            // Step 4: Build an Open vSwitch flow-table dump request using OpenVSwitchManager.
+            // Step 4: Dump Open vSwitch datapath flows (replaces `ovs-dpctl dump-flows`).
             //
-            // Open vSwitch exposes separate Generic Netlink families ("ovs_datapath", "ovs_vport",
-            // "ovs_flow"), each requiring its own nlctrl lookup. Here we target FAMILY_FLOW using
-            // its placeholder spec from EXAMPLE_PLACEHOLDER_FAMILIES and build an OVS_FLOW_CMD_GET
-            // message with NLM_F_DUMP so the kernel streams matching flows as multi-part messages.
+            // Before (shelling out + parsing flow lines):
+            //   ovs-dpctl dump-flows
+            //   ovs-dpctl del-flows
+            //
+            // After (netlink4java):
+            //   OpenVSwitchManager targeting FAMILY_FLOW (each OVS family — "ovs_datapath",
+            //   "ovs_vport", "ovs_flow" — needs its own nlctrl lookup in production):
+            //     ovs.buildDumpFlows(arena)       / ovs.listFlows(dpIfIndex, 2000)
+            //     ovs.buildDeleteAllFlows(dp, a)  (flushes all flows in a datapath)
             // -------------------------------------------------------------------------------------
             GenlFamilySpec ovsFlowSpec = EXAMPLE_PLACEHOLDER_FAMILIES.get(OpenVSwitchManager.FAMILY_FLOW);
             Result<MemorySegment, String> ovsReq = OpenVSwitchManager.open(
@@ -214,17 +215,19 @@ public final class GenericNetlinkExample {
                         return ovs.buildDumpFlows(arena);
                     }
                 });
-            System.out.println("OVS dump-flows request built: " + ovsReq.isSuccess());
+            System.out.println("OVS dump-flows request (`ovs-dpctl dump-flows`) built: " + ovsReq.isSuccess());
 
             // -------------------------------------------------------------------------------------
-            // Step 5: Subscribe to kernel packet-sampling events using PsampleManager.
+            // Step 5: Stream kernel sampled packets (replaces `psample` CLI / tc sample monitor).
             //
-            // Opens a NETLINK_GENERIC socket for "psample" using its placeholder spec from
-            // EXAMPLE_PLACEHOLDER_FAMILIES (in production, resolve "psample" with its own
-            // CTRL_CMD_GETFAMILY lookup and parse CTRL_ATTR_MCAST_GROUPS via
-            // parseFamilySpecResponse() to obtain the live "packets" group ID). Calling
-            // subscribePacketSamples() executes setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP)
-            // so the kernel delivers sampled packet notifications to this socket.
+            // Before (shelling out to a long-running CLI process and reading stdout):
+            //   psample
+            //
+            // After (netlink4java):
+            //   Join the "packets" multicast group via setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP)
+            //   and decode incoming frames with psample.parseSamplePackets(buf, bytesRead) or
+            //   zero-allocation psample.forEachSampleAttribute(...).
+            //   (Resolve "psample" via nlctrl.parseFamilySpecResponse() in production.)
             // -------------------------------------------------------------------------------------
             GenlFamilySpec psampleSpec = EXAMPLE_PLACEHOLDER_FAMILIES.get(PsampleManager.FAMILY_NAME);
             Result<Void, String> psampleSub = PsampleManager.open(
@@ -234,7 +237,7 @@ public final class GenericNetlinkExample {
                         return psample.subscribePacketSamples();
                     }
                 });
-            System.out.println("Psample multicast subscription result: " + psampleSub);
+            System.out.println("Psample multicast subscription (`psample`) result: " + psampleSub);
         }
     }
 }

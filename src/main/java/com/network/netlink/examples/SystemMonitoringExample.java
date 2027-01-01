@@ -26,25 +26,41 @@ import java.lang.foreign.ValueLayout;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Walkthrough of Linux system monitoring and telemetry Netlink facades:
+ * Shell-to-Netlink migration walkthrough for Linux system monitoring and telemetry:
+ * {@code udevadm monitor}, {@code auditctl}, and {@code getdelays}/{@code iotop} using
  * {@link UeventManager} ({@code NETLINK_KOBJECT_UEVENT}), {@link AuditManager}
  * ({@code NETLINK_AUDIT}), and {@link TaskStatsManager} (Generic Netlink {@code "TASKSTATS"}).
  *
- * <p>This example demonstrates three stages:
+ * <table>
+ *   <caption>Shell Command to netlink4java Mapping (System Monitoring)</caption>
+ *   <thead>
+ *     <tr><th>Traditional Shell Command</th><th>netlink4java Equivalent</th></tr>
+ *   </thead>
+ *   <tbody>
+ *     <tr><td>{@code udevadm monitor --kernel --property}</td><td>{@link UeventManager#open()} + {@link UeventManager#receiveNextEvent(int)}</td></tr>
+ *     <tr><td>{@code udevadm monitor --udev --property}</td><td>{@link UeventManager#openUdev()} + {@link UeventManager#receiveNextEvent(int)}</td></tr>
+ *     <tr><td>{@code auditctl -s} (query audit status)</td><td>{@link AuditManager#getStatus(int)} / {@link AuditManager#buildGetStatusRequest(Arena)}</td></tr>
+ *     <tr><td>{@code auditctl -e 1} (enable auditing)</td><td>{@link AuditManager#setStatus(AuditManager.AuditStatus, int)} / {@link AuditManager#buildEnableRequest(boolean, Arena)}</td></tr>
+ *     <tr><td>{@code auditctl -l} (list audit rules)</td><td>{@link AuditManager#listRules(int)} / {@link AuditManager#buildListRulesRequest(Arena)}</td></tr>
+ *     <tr><td>{@code getdelays -d -p 1} / {@code iotop}</td><td>{@link TaskStatsManager#getPidStats(int, int)} / {@link TaskStatsManager#buildPidStatsRequest(int, Arena)}</td></tr>
+ *   </tbody>
+ * </table>
+ *
+ * <p>This example demonstrates three stages (Steps 1–2 run purely in memory on any OS; Step 3
+ * opens a live Linux socket and is skipped gracefully on non-Linux hosts):
  * <ol>
  *   <li><b>Kernel kobject uevent decoding ({@link UeventManager.Uevent}):</b> Parses a raw
  *       NUL-delimited kernel uevent datagram ({@code <action>@<devpath>\0KEY=VALUE\0...}) into
- *       structured device metadata. Runs purely in memory on any OS.</li>
+ *       structured device metadata, replacing {@code udevadm monitor --kernel --property} stdout
+ *       scraping.</li>
  *   <li><b>Off-heap audit &amp; taskstats codecs ({@link AuditManager.AuditStatus},
  *       {@link TaskStatsManager.CpuDelayStats}):</b> Round-trips a 24-byte
- *       {@code struct audit_status} payload and decodes a 32-byte synthetic
- *       {@code struct taskstats} CPU delay accounting slice from an off-heap {@link Arena}.
- *       Runs purely in memory on any OS.</li>
+ *       {@code struct audit_status} payload (replaces {@code auditctl -s} / {@code auditctl -e 1})
+ *       and decodes real-offset {@code struct taskstats} CPU delay accounting counters (replaces
+ *       {@code getdelays -d -p <pid>}).</li>
  *   <li><b>Live {@code TASKSTATS} socket &amp; PID query ({@link TaskStatsManager}):</b> Opens a
  *       {@code NETLINK_GENERIC} socket for {@code "TASKSTATS"} (using illustrative family ID
- *       {@code 27}) and builds a {@code TASKSTATS_CMD_GET} request for PID {@code 1}. Requires
- *       Linux; on non-Linux systems, {@link TaskStatsManager#open(short)} fails fast with an
- *       unsupported-OS {@link Result.Failure} and this step is skipped gracefully.</li>
+ *       {@code 27}) and builds a {@code TASKSTATS_CMD_GET} request for PID {@code 1}.</li>
  * </ol>
  *
  * <p><b>Note on placeholder family ID:</b> In production on Linux, resolve the live
@@ -72,8 +88,13 @@ public final class SystemMonitoringExample {
         // -----------------------------------------------------------------------------------------
         // Step 1: Parse a Linux kernel kobject uevent payload (cross-platform, pure byte parsing).
         //
-        // The kernel broadcasts hotplug/device events over NETLINK_KOBJECT_UEVENT as a sequence of
-        // NUL-terminated UTF-8 strings: a header ("<action>@<devpath>") followed by KEY=VALUE pairs.
+        // Before (shelling out to a long-running child process and scraping stdout blocks):
+        //   udevadm monitor --kernel --property
+        //   udevadm monitor --udev --property
+        //
+        // After (netlink4java):
+        //   On Linux, open UeventManager.open() (or openUdev()) and call receiveNextEvent(5000).
+        //   Below we decode the exact NUL-delimited datagram format emitted by the kernel.
         // -----------------------------------------------------------------------------------------
         String rawEvent = String.join("\0",
             "add@/devices/virtual/net/veth0",
@@ -94,9 +115,16 @@ public final class SystemMonitoringExample {
         // Arena.ofConfined() owns all off-heap buffers allocated in Steps 2 and 3.
         try (Arena arena = Arena.ofConfined()) {
             // -------------------------------------------------------------------------------------
-            // Step 2a: Serialize and decode a 24-byte `struct audit_status` payload off-heap.
+            // Step 2a: Serialize and decode `struct audit_status` off-heap.
             //
-            // Fields (six 32-bit ints):
+            // Before (shelling out):
+            //   auditctl -s                (query status)
+            //   auditctl -e 1 -r 100 -b 8192
+            //   auditctl -l                (list rules -> AuditManager.listRules(timeoutMs))
+            //
+            // After (netlink4java):
+            //   On Linux, call AuditManager.open() -> getStatus(2000) / setStatus(status, 2000) /
+            //   listRules(2000). Here we round-trip the 24-byte struct audit_status payload:
             //   - mask:         AUDIT_STATUS_ENABLED | AUDIT_STATUS_PID (which fields to apply)
             //   - enabled:      1 (enable kernel audit subsystem)
             //   - failure:      0 (AUDIT_FAIL_SILENT)
@@ -113,10 +141,13 @@ public final class SystemMonitoringExample {
             System.out.println("Decoded AuditStatus: enabled=" + roundTripped.enabled() + ", pid=" + roundTripped.pid());
 
             // -------------------------------------------------------------------------------------
-            // Step 2b: Decode 64-bit CPU delay accounting counters from a `struct taskstats` slice.
+            // Step 2b: Decode 64-bit CPU delay accounting counters from `struct taskstats`.
             //
-            // Populates a 64-bit Linux `struct taskstats` buffer (minimum 80 bytes) at real kernel
-            // <linux/taskstats.h> offsets:
+            // Before (shelling out or scraping /proc/<pid>/schedstat):
+            //   getdelays -d -p <pid>
+            //
+            // After (netlink4java):
+            //   Decode directly from real <linux/taskstats.h> offsets (minimum 80 bytes):
             //   - offset  0: version               = 12 (__u16)
             //   - offset 16: cpu_count             = 10 scheduling events
             //   - offset 24: cpu_delay_total       = 120,000 ns run-queue wait delay
@@ -135,16 +166,15 @@ public final class SystemMonitoringExample {
             // -------------------------------------------------------------------------------------
             // Step 3: Open a live TaskStatsManager on Linux and build a PID stats request.
             //
-            // Opens and binds a NETLINK_GENERIC socket targeting the "TASKSTATS" family (using
-            // illustrative family ID 27; resolve dynamically via nlctrl in production), then
-            // builds a TASKSTATS_CMD_GET request carrying TASKSTATS_CMD_ATTR_PID = 1 (init).
+            // Replaces `getdelays -d -p 1` (or live `ts.getPidStats(1, 2000)` on Linux).
+            // Uses illustrative family ID 27; resolve dynamically via nlctrl in production.
             // On non-Linux systems, open() returns Result.Failure with an unsupported-OS message.
             // -------------------------------------------------------------------------------------
             Result<TaskStatsManager, String> tsRes = TaskStatsManager.open((short) 27);
             if (tsRes instanceof Result.Success<TaskStatsManager, String>(var ts)) {
                 try (ts) {
                     MemorySegment pidReq = ts.buildPidStatsRequest(1, arena).getOrThrow();
-                    System.out.println("Built TASKSTATS PID request: " + pidReq.byteSize() + " bytes");
+                    System.out.println("Built TASKSTATS PID request (`getdelays -d -p 1`): " + pidReq.byteSize() + " bytes");
                 }
             } else if (tsRes instanceof Result.Failure<TaskStatsManager, String>(var err)) {
                 System.out.println("Live TaskStatsManager skipped (non-Linux or unavailable): " + err);
