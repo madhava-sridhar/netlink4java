@@ -205,6 +205,17 @@ class OpenVSwitchManagerTest {
             // NEW requires both key and actions
             assertTrue(manager.buildAddFlow(7, null, null, a -> a.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 3), ufid, arena).isFailure());
             assertTrue(manager.buildAddFlow(7, k -> k.attrInt(OpenVSwitchManager.OVS_KEY_ATTR_IN_PORT, 2), null, null, ufid, arena).isFailure());
+            // Oversized UFIDs (> MAX_UFID_LENGTH) are rejected in NEW and SET
+            byte[] oversizedUfid = new byte[OpenVSwitchManager.MAX_UFID_LENGTH + 1];
+            assertTrue(manager.buildAddFlow(
+                7,
+                k -> k.attrInt(OpenVSwitchManager.OVS_KEY_ATTR_IN_PORT, 2),
+                null,
+                a -> a.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 3),
+                oversizedUfid,
+                arena
+            ).isFailure());
+            assertTrue(manager.buildSetFlow(7, null, null, null, oversizedUfid, true, arena).isFailure());
             // SET requires key whenever actions are supplied; UFID-only stats clear is allowed
             assertTrue(manager.buildSetFlow(7, null, null, a -> a.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 4), ufid, true, arena).isFailure());
             assertTrue(manager.buildSetFlow(7, null, null, null, ufid, true, arena).isSuccess());
@@ -392,6 +403,47 @@ class OpenVSwitchManagerTest {
                 arena
             ).getOrThrow();
             assertTrue(manager.parseFlows(badFlowTcpFlags, badFlowTcpFlags.byteSize()).isFailure());
+
+            // Malformed nested flow/packet attributes fail instead of being silently treated as absent
+            byte[] truncatedNested = new byte[] { 0x04, 0x00 };
+            MemorySegment badFlowKey = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_FLOW_CMD_NEW, (short) 0, 7,
+                b -> b.attrBytes((short) (OpenVSwitchManager.OVS_FLOW_ATTR_KEY | NetlinkLayouts.NLA_F_NESTED), truncatedNested),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parseFlows(badFlowKey, badFlowKey.byteSize()).isFailure());
+
+            MemorySegment badFlowMask = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_FLOW_CMD_NEW, (short) 0, 7,
+                b -> b.attrBytes((short) (OpenVSwitchManager.OVS_FLOW_ATTR_MASK | NetlinkLayouts.NLA_F_NESTED), truncatedNested),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parseFlows(badFlowMask, badFlowMask.byteSize()).isFailure());
+
+            MemorySegment badFlowActions = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_FLOW_CMD_NEW, (short) 0, 7,
+                b -> b.attrBytes((short) (OpenVSwitchManager.OVS_FLOW_ATTR_ACTIONS | NetlinkLayouts.NLA_F_NESTED), truncatedNested),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parseFlows(badFlowActions, badFlowActions.byteSize()).isFailure());
+
+            MemorySegment badPacketKey = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_PACKET_CMD_MISS, (short) 0, 7,
+                b -> b.attrBytes((short) (OpenVSwitchManager.OVS_PACKET_ATTR_KEY | NetlinkLayouts.NLA_F_NESTED), truncatedNested),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parsePacketUpcalls(badPacketKey, badPacketKey.byteSize()).isFailure());
+
+            // Valid empty nested containers still succeed with empty lists
+            MemorySegment emptyNestedFlow = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_FLOW_CMD_NEW, (short) 0, 7,
+                b -> b.attrNested(OpenVSwitchManager.OVS_FLOW_ATTR_KEY, k -> {})
+                    .attrNested(OpenVSwitchManager.OVS_FLOW_ATTR_ACTIONS, a -> {}),
+                arena
+            ).getOrThrow();
+            var emptyFlow = manager.parseFlows(emptyNestedFlow, emptyNestedFlow.byteSize()).getOrThrow().getFirst();
+            assertTrue(emptyFlow.keyAttributes().isEmpty());
+            assertTrue(emptyFlow.actionAttributes().isEmpty());
         }
     }
 

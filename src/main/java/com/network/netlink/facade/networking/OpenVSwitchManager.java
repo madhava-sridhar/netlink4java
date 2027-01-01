@@ -538,6 +538,9 @@ public final class OpenVSwitchManager implements AutoCloseable {
         if (dpIfIndex <= 0) {
             return Result.failure("Datapath interface index must be positive: " + dpIfIndex);
         }
+        if (ufid != null && ufid.length > MAX_UFID_LENGTH) {
+            return Result.failure("UFID length must be between 1 and " + MAX_UFID_LENGTH + " bytes");
+        }
         if (cmd == OVS_FLOW_CMD_NEW) {
             if (keyConfigurer == null) {
                 return Result.failure("OVS_FLOW_CMD_NEW requires a flow key");
@@ -808,19 +811,25 @@ public final class OpenVSwitchManager implements AutoCloseable {
                     }
                     case OVS_FLOW_ATTR_TCP_FLAGS -> tcpFlags = Byte.toUnsignedInt(a.asByte());
                     case OVS_FLOW_ATTR_KEY -> {
-                        if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var k)) {
-                            keys = detachAttributes(k);
+                        Result<List<NetlinkMessageParser.TlvAttribute>, String> parsed = a.parseNested();
+                        if (parsed instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                            return Result.failure("Malformed OVS_FLOW_ATTR_KEY: " + err);
                         }
+                        keys = detachAttributes(parsed.getOrThrow());
                     }
                     case OVS_FLOW_ATTR_MASK -> {
-                        if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var m)) {
-                            masks = detachAttributes(m);
+                        Result<List<NetlinkMessageParser.TlvAttribute>, String> parsed = a.parseNested();
+                        if (parsed instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                            return Result.failure("Malformed OVS_FLOW_ATTR_MASK: " + err);
                         }
+                        masks = detachAttributes(parsed.getOrThrow());
                     }
                     case OVS_FLOW_ATTR_ACTIONS -> {
-                        if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var act)) {
-                            actions = detachAttributes(act);
+                        Result<List<NetlinkMessageParser.TlvAttribute>, String> parsed = a.parseNested();
+                        if (parsed instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                            return Result.failure("Malformed OVS_FLOW_ATTR_ACTIONS: " + err);
                         }
+                        actions = detachAttributes(parsed.getOrThrow());
                     }
                     default -> { }
                 }
@@ -839,9 +848,11 @@ public final class OpenVSwitchManager implements AutoCloseable {
                     case OVS_PACKET_ATTR_PACKET -> packetData = a.asBytes();
                     case OVS_PACKET_ATTR_USERDATA -> userData = a.asBytes();
                     case OVS_PACKET_ATTR_KEY -> {
-                        if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var k)) {
-                            keys = detachAttributes(k);
+                        Result<List<NetlinkMessageParser.TlvAttribute>, String> parsed = a.parseNested();
+                        if (parsed instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                            return Result.failure("Malformed OVS_PACKET_ATTR_KEY: " + err);
                         }
+                        keys = detachAttributes(parsed.getOrThrow());
                     }
                     default -> { }
                 }
