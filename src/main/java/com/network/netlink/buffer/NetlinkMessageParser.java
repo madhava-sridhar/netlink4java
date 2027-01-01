@@ -19,6 +19,7 @@ package com.network.netlink.buffer;
 import com.network.netlink.util.Result;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -96,16 +97,58 @@ public final class NetlinkMessageParser {
         short type,
         MemorySegment value
     ) {
+        private static final ValueLayout.OfShort BE_SHORT_UNALIGNED =
+            ValueLayout.JAVA_SHORT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
+        private static final ValueLayout.OfInt BE_INT_UNALIGNED =
+            ValueLayout.JAVA_INT_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
+        private static final ValueLayout.OfLong BE_LONG_UNALIGNED =
+            ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
+
+        /** Returns the attribute type with {@code NLA_F_NESTED} and {@code NLA_F_NET_BYTEORDER} masked off. */
+        public short maskedType() {
+            return (short) (Short.toUnsignedInt(type) & NetlinkLayouts.NLA_TYPE_MASK);
+        }
+
+        /** Returns {@code true} if {@link NetlinkLayouts#NLA_F_NESTED} is set on {@link #type}. */
+        public boolean isNested() {
+            return (Short.toUnsignedInt(type) & NetlinkLayouts.NLA_F_NESTED) != 0;
+        }
+
         public byte[] asBytes() {
             return value.toArray(ValueLayout.JAVA_BYTE);
+        }
+
+        public byte asByte() {
+            return value.get(ValueLayout.JAVA_BYTE, 0);
         }
 
         public int asInt() {
             return value.get(ValueLayout.JAVA_INT_UNALIGNED, 0);
         }
 
+        public int asBeInt() {
+            return value.get(BE_INT_UNALIGNED, 0);
+        }
+
+        public long asLong() {
+            return value.get(ValueLayout.JAVA_LONG_UNALIGNED, 0);
+        }
+
+        public long asBeLong() {
+            return value.get(BE_LONG_UNALIGNED, 0);
+        }
+
         public short asShort() {
             return value.get(ValueLayout.JAVA_SHORT_UNALIGNED, 0);
+        }
+
+        public short asBeShort() {
+            return value.get(BE_SHORT_UNALIGNED, 0);
+        }
+
+        /** Parses this attribute's payload as a nested sequence of TLV attributes. */
+        public Result<List<TlvAttribute>, String> parseNested() {
+            return NetlinkMessageParser.parseAttributes(value);
         }
 
         /**

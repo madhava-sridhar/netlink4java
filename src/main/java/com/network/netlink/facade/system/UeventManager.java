@@ -27,12 +27,63 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.function.BiPredicate;
 
+/**
+ * Classic Netlink facade for Linux kernel and {@code systemd-udevd} device hotplug notifications
+ * ({@code NETLINK_KOBJECT_UEVENT}, protocol {@code 15}).
+ *
+ * <p><b>Linux context:</b> Whenever kernel devices ({@code kobject}s) are added, removed, bound,
+ * or change state (such as USB drives, block devices, PCI devices, or virtual network interfaces),
+ * the Linux kernel broadcasts NUL-delimited text datagrams
+ * ({@code <action>@<devpath>\0KEY=VALUE\0...}) over multicast group {@link #UDEV_MONITOR_KERNEL}
+ * ({@code 1}). After applying udev rules, {@code systemd-udevd} rebroadcasts enriched events
+ * prefixed with a 40-byte {@code "libudev\0"} binary header over {@link #UDEV_MONITOR_UDEV}
+ * ({@code 2}).
+ *
+ * <p><b>What this manager does:</b>
+ * <ul>
+ *   <li>Opens and binds a non-blocking {@code AF_NETLINK} / {@code SOCK_RAW} socket subscribed to
+ *       {@link #UDEV_MONITOR_KERNEL} ({@link #open()}), {@link #UDEV_MONITOR_UDEV}
+ *       ({@link #openUdev()}), or any custom multicast bitmask ({@link #open(int)}, such as
+ *       {@link #UDEV_MONITOR_ALL}).</li>
+ *   <li>Parses both raw kernel uevent datagrams and {@code "libudev\0"}-framed {@code systemd-udevd}
+ *       datagrams into structured {@link Uevent} records ({@link #parseEvent},
+ *       {@link Uevent#fromBytes}, {@link Uevent#fromSegment}) with typed accessors for
+ *       {@code ACTION}, {@code DEVPATH}, {@code SUBSYSTEM}, {@code DEVNAME}, {@code SEQNUM},
+ *       {@code DEVTYPE}, {@code DRIVER}, {@code MAJOR}, {@code MINOR}, and all {@code KEY=VALUE}
+ *       properties.</li>
+ *   <li>Supports high-rate hotplug filtering without allocating a property map via the zero-map
+ *       off-heap streaming visitor {@link #forEachEventProperty}, plus {@link #receiveNextEvent}.</li>
+ * </ul>
+ *
+ * <p><b>Sample usage:</b>
+ * <pre>{@code
+ * Result<UeventManager, String> openRes = UeventManager.open();
+ * if (openRes instanceof Result.Success<UeventManager, String>(var uevents)) {
+ *     try (uevents) {
+ *         var eventRes = uevents.receiveNextEvent(5000);
+ *         if (eventRes instanceof Result.Success<UeventManager.Uevent, String>(var event)) {
+ *             System.out.println(event.action() + " " + event.subsystem()
+ *                 + " " + event.devName() + " seq=" + event.seqNum());
+ *         }
+ *     }
+ * }
+ * }</pre>
+ */
 public final class UeventManager implements AutoCloseable {
 
     public static final int NETLINK_KOBJECT_UEVENT = 15;
 
-    // Standard uevent broadcast multicast group bitmask (1 << 0)
+    /** Standard kernel uevent broadcast multicast group bitmask ({@code 1 << 0}). */
     public static final int UDEV_MONITOR_KERNEL = 1;
+    /** Processed {@code systemd-udevd} monitor multicast group bitmask ({@code 1 << 1}). */
+    public static final int UDEV_MONITOR_UDEV = 2;
+    /** Combined multicast bitmask receiving both kernel and {@code systemd-udevd} events. */
+    public static final int UDEV_MONITOR_ALL = UDEV_MONITOR_KERNEL | UDEV_MONITOR_UDEV;
+
+    private static final byte[] LIBUDEV_PREFIX = { 'l', 'i', 'b', 'u', 'd', 'e', 'v', 0 };
+    private static final int LIBUDEV_HEADER_MIN_LEN = 40;
+    private static final int LIBUDEV_PROPERTIES_OFF_OFFSET = 16;
+    private static final int LIBUDEV_PROPERTIES_LEN_OFFSET = 20;
 
     private final NetlinkSocket socket;
 
@@ -48,6 +99,30 @@ public final class UeventManager implements AutoCloseable {
         String devName,
         Map<String, String> properties
     ) {
+        public String seqNum() {
+            return properties.getOrDefault("SEQNUM", "");
+        }
+
+        public String devType() {
+            return properties.getOrDefault("DEVTYPE", "");
+        }
+
+        public String driver() {
+            return properties.getOrDefault("DRIVER", "");
+        }
+
+        public String major() {
+            return properties.getOrDefault("MAJOR", "");
+        }
+
+        public String minor() {
+            return properties.getOrDefault("MINOR", "");
+        }
+
+        public String property(String key) {
+            return key == null ? "" : properties.getOrDefault(key, "");
+        }
+
         public static Result<Uevent, String> fromSegment(MemorySegment buffer, long bytesRead) {
             if (buffer == null || bytesRead <= 0) {
                 return Result.failure("Uevent buffer must not be null or empty");
@@ -72,14 +147,33 @@ public final class UeventManager implements AutoCloseable {
                 return Result.failure("Uevent payload must not be empty");
             }
 
-            // Scan raw bytes directly splitting on '\0' or '\n' (ignoring '\r') to avoid
-            // full-buffer String replacement and regex splitting during hotplug bursts.
+            int pos = 0;
+            int len = raw.length;
             String header = "";
-            Map<String, String> props = new LinkedHashMap<>();
             boolean headerCaptured = false;
 
-            int len = raw.length;
-            int pos = 0;
+            // Detect systemd-udevd "libudev\0" binary monitor frame header (40 bytes)
+            if (hasLibudevPrefix(raw)) {
+                MemorySegment hdrSeg = MemorySegment.ofArray(raw);
+                int propsOff = hdrSeg.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_OFF_OFFSET);
+                int propsLen = hdrSeg.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_LEN_OFFSET);
+                if (propsOff < LIBUDEV_HEADER_MIN_LEN
+                    || propsOff > raw.length
+                    || propsLen < 0
+                    || propsLen > raw.length - propsOff) {
+                    return Result.failure("Malformed libudev monitor header: properties_off=" + propsOff
+                        + ", properties_len=" + propsLen + ", available=" + raw.length);
+                }
+                pos = propsOff;
+                len = propsLen == 0 ? raw.length : propsOff + propsLen;
+                header = "libudev";
+                headerCaptured = true;
+            }
+
+            // Scan raw bytes directly splitting on '\0' or '\n' (ignoring '\r') to avoid
+            // full-buffer String replacement and regex splitting during hotplug bursts.
+            Map<String, String> props = new LinkedHashMap<>();
+
             while (pos < len) {
                 int start = pos;
                 int eqIdx = -1;
@@ -120,6 +214,9 @@ public final class UeventManager implements AutoCloseable {
             if (!headerCaptured && props.isEmpty()) {
                 return Result.failure("Malformed uevent payload: no header or KEY=VALUE entries found");
             }
+            if ("libudev".equals(header) && props.isEmpty()) {
+                return Result.failure("Malformed libudev payload: no KEY=VALUE entries found");
+            }
 
             return Result.success(new Uevent(
                 header,
@@ -133,9 +230,9 @@ public final class UeventManager implements AutoCloseable {
 
         /**
          * Streaming zero-{@link LinkedHashMap} visitor over raw uevent {@code KEY=VALUE} entries
-         * directly from off-heap memory, allowing high-rate hotplug consumers to filter events
-         * without materializing a full property map. Return {@code false} from {@code visitor} to
-         * stop scanning early.
+         * directly from off-heap memory (supporting both raw kernel uevents and {@code "libudev\0"}
+         * monitor frames), allowing high-rate hotplug consumers to filter events without
+         * materializing a full property map. Return {@code false} from {@code visitor} to stop early.
          */
         public static Result<Void, String> forEachProperty(
             MemorySegment buffer,
@@ -157,14 +254,29 @@ public final class UeventManager implements AutoCloseable {
                 return Result.failure("Property visitor must not be null");
             }
 
+            long pos = 0L;
+            long limit = bytesRead;
+            if (hasLibudevPrefix(buffer, bytesRead)) {
+                int propsOff = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_OFF_OFFSET);
+                int propsLen = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_LEN_OFFSET);
+                if (propsOff < LIBUDEV_HEADER_MIN_LEN
+                    || propsOff > bytesRead
+                    || propsLen < 0
+                    || propsLen > bytesRead - propsOff) {
+                    return Result.failure("Malformed libudev monitor header: properties_off=" + propsOff
+                        + ", properties_len=" + propsLen + ", available=" + bytesRead);
+                }
+                pos = propsOff;
+                limit = propsLen == 0 ? bytesRead : (long) propsOff + propsLen;
+            }
+
             // Scan directly off-heap without copying the full datagram; early termination
             // touches only the bytes preceding the stopping property.
             byte[] scratch = new byte[64];
-            long pos = 0L;
-            while (pos < bytesRead) {
+            while (pos < limit) {
                 long start = pos;
                 long eqIdx = -1L;
-                while (pos < bytesRead) {
+                while (pos < limit) {
                     byte b = buffer.get(ValueLayout.JAVA_BYTE, pos);
                     if (b == 0 || b == '\n') {
                         break;
@@ -201,6 +313,30 @@ public final class UeventManager implements AutoCloseable {
             return Result.success(null);
         }
 
+        private static boolean hasLibudevPrefix(byte[] raw) {
+            if (raw.length < LIBUDEV_HEADER_MIN_LEN) {
+                return false;
+            }
+            for (int i = 0; i < LIBUDEV_PREFIX.length; i++) {
+                if (raw[i] != LIBUDEV_PREFIX[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean hasLibudevPrefix(MemorySegment buffer, long bytesRead) {
+            if (bytesRead < LIBUDEV_HEADER_MIN_LEN) {
+                return false;
+            }
+            for (int i = 0; i < LIBUDEV_PREFIX.length; i++) {
+                if (buffer.get(ValueLayout.JAVA_BYTE, i) != LIBUDEV_PREFIX[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private static long trimStart(MemorySegment buffer, long start, long end) {
             long p = start;
             while (p < end && (buffer.get(ValueLayout.JAVA_BYTE, p) & 0xFF) <= ' ') {
@@ -230,6 +366,11 @@ public final class UeventManager implements AutoCloseable {
         return open(UDEV_MONITOR_KERNEL);
     }
 
+    /** Opens a {@code NETLINK_KOBJECT_UEVENT} socket subscribed to {@code systemd-udevd} processed events. */
+    public static Result<UeventManager, String> openUdev() {
+        return open(UDEV_MONITOR_UDEV);
+    }
+
     public static Result<UeventManager, String> open(int multicastGroups) {
         Result<NetlinkSocket, String> sockResult = NetlinkSocket.newSocket(
             NetlinkConstants.SOCK_RAW,
@@ -247,6 +388,28 @@ public final class UeventManager implements AutoCloseable {
         }
 
         return Result.success(new UeventManager(sock));
+    }
+
+    /** Waits up to {@code timeoutMs} milliseconds for the next hotplug datagram and decodes it. */
+    public Result<Uevent, String> receiveNextEvent(int timeoutMs) {
+        if (socket == null) {
+            return Result.failure("UeventManager socket is not initialized");
+        }
+        Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(timeoutMs);
+        if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
+            return Result.failure(err);
+        }
+        return parseReceivedDatagram(recvRes.getOrThrow());
+    }
+
+    Result<Uevent, String> parseReceivedDatagram(NetlinkSocket.ReceivedDatagram datagram) {
+        if (datagram == null || datagram.isEmpty()) {
+            return Result.failure("Timed out waiting for uevent datagram");
+        }
+        if (datagram.truncated()) {
+            return Result.failure("Received truncated uevent datagram (" + datagram.bytesRead() + " bytes)");
+        }
+        return parseEvent(datagram.data(), datagram.bytesRead());
     }
 
     public Result<Uevent, String> parseEvent(MemorySegment buffer, long bytesRead) {
@@ -279,4 +442,3 @@ public final class UeventManager implements AutoCloseable {
         }
     }
 }
-
