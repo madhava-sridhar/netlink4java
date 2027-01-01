@@ -152,9 +152,9 @@ public final class AuditManager implements AutoCloseable {
     public static final int AUDIT_FILTERKEY = 210;
 
     public static final int AUDIT_EQUAL = 0x40000000;
-    public static final int AUDIT_NOT_EQUAL = 0x20000000;
-    public static final int AUDIT_GREATER_THAN = 0x10000000;
-    public static final int AUDIT_LESS_THAN = 0x08000000;
+    public static final int AUDIT_NOT_EQUAL = 0x30000000;
+    public static final int AUDIT_GREATER_THAN = 0x20000000;
+    public static final int AUDIT_LESS_THAN = 0x10000000;
 
     public static final short NLM_F_REQUEST = 0x0001;
     public static final short NLM_F_ACK = 0x0004;
@@ -630,42 +630,26 @@ public final class AuditManager implements AutoCloseable {
     // -------------------------------------------------------------------------
 
     public Result<ExtendedAuditStatus, String> parseStatusReply(MemorySegment buffer, long bytesRead) {
-        final var outcome = new Object() {
-            Result<ExtendedAuditStatus, String> value;
-        };
-        Result<Void, String> scanRes = NetlinkMessageParser.forEachMessage(
-            buffer,
-            bytesRead,
-            (len, type, flags, seq, pid, payload) -> {
-                if (type == NetlinkMessageParser.NLMSG_ERROR) {
-                    Result<NetlinkMessageParser.NetlinkError, String> errRes =
-                        NetlinkMessageParser.parseErrorPayload(payload);
-                    if (errRes instanceof Result.Failure<NetlinkMessageParser.NetlinkError, String>(var pErr)) {
-                        outcome.value = Result.failure(pErr);
-                        return false;
-                    }
-                    if (!errRes.getOrThrow().isAck()) {
-                        outcome.value = Result.failure("Audit netlink error: errno=" + errRes.getOrThrow().errorCode());
-                        return false;
-                    }
-                    return true;
-                }
-                if (type == AUDIT_GET) {
-                    outcome.value = ExtendedAuditStatus.fromSegment(payload);
-                    return false;
-                }
-                return true;
-            }
-        );
-        if (scanRes instanceof Result.Failure<Void, String>(var err)) {
-            return Result.failure(err);
-        }
-        return outcome.value != null ? outcome.value : Result.failure("No AUDIT_GET reply found in buffer");
+        Result<ExtendedAuditStatus, String> matched =
+            matchReplyInDatagram(buffer, bytesRead, AUDIT_GET, null, ExtendedAuditStatus::fromSegment);
+        return matched != null ? matched : Result.failure("No AUDIT_GET reply found in buffer");
     }
 
     public Result<AuditFeatures, String> parseFeaturesReply(MemorySegment buffer, long bytesRead) {
+        Result<AuditFeatures, String> matched =
+            matchReplyInDatagram(buffer, bytesRead, AUDIT_GET_FEATURE, null, AuditFeatures::fromSegment);
+        return matched != null ? matched : Result.failure("No AUDIT_GET_FEATURE reply found in buffer");
+    }
+
+    static <T> Result<T, String> matchReplyInDatagram(
+        MemorySegment buffer,
+        long bytesRead,
+        short expectedType,
+        Integer expectedSeq,
+        java.util.function.Function<MemorySegment, Result<T, String>> payloadDecoder
+    ) {
         final var outcome = new Object() {
-            Result<AuditFeatures, String> value;
+            Result<T, String> value;
         };
         Result<Void, String> scanRes = NetlinkMessageParser.forEachMessage(
             buffer,
@@ -678,14 +662,21 @@ public final class AuditManager implements AutoCloseable {
                         outcome.value = Result.failure(pErr);
                         return false;
                     }
-                    if (!errRes.getOrThrow().isAck()) {
-                        outcome.value = Result.failure("Audit netlink error: errno=" + errRes.getOrThrow().errorCode());
+                    NetlinkMessageParser.NetlinkError nlErr = errRes.getOrThrow();
+                    if (expectedSeq != null && seq != expectedSeq && nlErr.originalSequence() != expectedSeq) {
+                        return true;
+                    }
+                    if (!nlErr.isAck()) {
+                        outcome.value = Result.failure("Audit netlink error: errno=" + nlErr.errorCode());
                         return false;
                     }
                     return true;
                 }
-                if (type == AUDIT_GET_FEATURE) {
-                    outcome.value = AuditFeatures.fromSegment(payload);
+                if (type == expectedType) {
+                    if (expectedSeq != null && seq != expectedSeq) {
+                        return true;
+                    }
+                    outcome.value = payloadDecoder.apply(payload);
                     return false;
                 }
                 return true;
@@ -694,10 +685,18 @@ public final class AuditManager implements AutoCloseable {
         if (scanRes instanceof Result.Failure<Void, String>(var err)) {
             return Result.failure(err);
         }
-        return outcome.value != null ? outcome.value : Result.failure("No AUDIT_GET_FEATURE reply found in buffer");
+        return outcome.value;
     }
 
     public Result<List<AuditRuleData>, String> parseRulesReply(MemorySegment buffer, long bytesRead) {
+        return parseRulesReply(buffer, bytesRead, null);
+    }
+
+    public Result<List<AuditRuleData>, String> parseRulesReply(
+        MemorySegment buffer,
+        long bytesRead,
+        Integer expectedSeq
+    ) {
         List<AuditRuleData> rules = new ArrayList<>();
         final var errorBox = new Object() {
             String message;
@@ -713,13 +712,20 @@ public final class AuditManager implements AutoCloseable {
                         errorBox.message = pErr;
                         return false;
                     }
-                    if (!errRes.getOrThrow().isAck()) {
-                        errorBox.message = "Audit netlink error: errno=" + errRes.getOrThrow().errorCode();
+                    NetlinkMessageParser.NetlinkError nlErr = errRes.getOrThrow();
+                    if (expectedSeq != null && seq != expectedSeq && nlErr.originalSequence() != expectedSeq) {
+                        return true;
+                    }
+                    if (!nlErr.isAck()) {
+                        errorBox.message = "Audit netlink error: errno=" + nlErr.errorCode();
                         return false;
                     }
                     return true;
                 }
                 if (type == AUDIT_LIST_RULES) {
+                    if (expectedSeq != null && seq != expectedSeq) {
+                        return true;
+                    }
                     Result<AuditRuleData, String> ruleRes = AuditRuleData.fromSegment(payload);
                     if (ruleRes instanceof Result.Failure<AuditRuleData, String>(var err)) {
                         errorBox.message = err;
@@ -739,8 +745,32 @@ public final class AuditManager implements AutoCloseable {
         return Result.success(Collections.unmodifiableList(rules));
     }
 
-    /** Decodes audit event messages from a raw Netlink buffer into typed {@link AuditEvent} records. */
+    /**
+     * Decodes audit event messages from a raw Netlink buffer into typed {@link AuditEvent} records.
+     *
+     * <p>Handles both standard Netlink framing (multicast {@code AUDIT_NLGRP_READLOG} records,
+     * ACKs, errors, and control replies) and the Linux {@code kauditd} unicast quirk where
+     * {@code nlmsg_len} stores only the payload length ({@code nlmsg_len + NLMSG_HDRLEN == bytesRead}).
+     */
     public Result<List<AuditEvent>, String> parseEvents(MemorySegment buffer, long bytesRead) {
+        if (buffer == null || bytesRead < 0) {
+            return Result.failure("Buffer must not be null and bytesRead must be non-negative");
+        }
+        if (bytesRead > buffer.byteSize()) {
+            return Result.failure("bytesRead (" + bytesRead + ") exceeds buffer size (" + buffer.byteSize() + ")");
+        }
+        long hdrSize = NetlinkLayouts.NLMSG_HDRLEN;
+        if (bytesRead >= hdrSize) {
+            int msgLen = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_LEN_OFFSET);
+            short msgType = buffer.get(ValueLayout.JAVA_SHORT_UNALIGNED, NetlinkLayouts.NLMSG_TYPE_OFFSET);
+            if (isUnicastAuditFrame(buffer, bytesRead, msgLen, msgType)) {
+                int msgSeq = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_SEQ_OFFSET);
+                int msgPid = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_PID_OFFSET);
+                MemorySegment payload = msgLen > 0 ? buffer.asSlice(hdrSize, msgLen) : MemorySegment.NULL;
+                return Result.success(List.of(new AuditEvent(msgType, msgSeq, msgPid, decodeAuditText(payload))));
+            }
+        }
+
         List<AuditEvent> events = new ArrayList<>();
         final var errorBox = new Object() {
             String message;
@@ -765,16 +795,7 @@ public final class AuditManager implements AutoCloseable {
                 if (type == NetlinkMessageParser.NLMSG_DONE) {
                     return true;
                 }
-                String text = "";
-                if (payload != null && !payload.equals(MemorySegment.NULL) && payload.byteSize() > 0) {
-                    byte[] raw = payload.toArray(ValueLayout.JAVA_BYTE);
-                    int actualLen = raw.length;
-                    while (actualLen > 0 && raw[actualLen - 1] == 0) {
-                        actualLen--;
-                    }
-                    text = new String(raw, 0, actualLen, StandardCharsets.UTF_8);
-                }
-                events.add(new AuditEvent(type, seq, pid, text));
+                events.add(new AuditEvent(type, seq, pid, decodeAuditText(payload)));
                 return true;
             }
         );
@@ -787,33 +808,58 @@ public final class AuditManager implements AutoCloseable {
         return Result.success(Collections.unmodifiableList(events));
     }
 
+    private static boolean isUnicastAuditFrame(
+        MemorySegment buffer,
+        long bytesRead,
+        int msgLen,
+        short msgType
+    ) {
+        long hdrSize = NetlinkLayouts.NLMSG_HDRLEN;
+        if (msgLen < 0 || (long) msgLen + hdrSize != bytesRead) {
+            return false;
+        }
+        if (msgType == NetlinkMessageParser.NLMSG_NOOP
+            || msgType == NetlinkMessageParser.NLMSG_ERROR
+            || msgType == NetlinkMessageParser.NLMSG_DONE
+            || msgType == NetlinkMessageParser.NLMSG_OVERRUN) {
+            return false;
+        }
+        if (msgLen >= hdrSize && NetlinkLayouts.align4((long) msgLen) + hdrSize == bytesRead) {
+            long nextOff = NetlinkLayouts.align4((long) msgLen);
+            int nextLen = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, nextOff + NetlinkLayouts.NLMSG_LEN_OFFSET);
+            short nextType = buffer.get(ValueLayout.JAVA_SHORT_UNALIGNED, nextOff + NetlinkLayouts.NLMSG_TYPE_OFFSET);
+            if (nextLen == hdrSize
+                && (nextType == NetlinkMessageParser.NLMSG_DONE || nextType == NetlinkMessageParser.NLMSG_NOOP)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String decodeAuditText(MemorySegment payload) {
+        if (payload == null || payload.equals(MemorySegment.NULL) || payload.byteSize() == 0) {
+            return "";
+        }
+        byte[] raw = payload.toArray(ValueLayout.JAVA_BYTE);
+        int actualLen = raw.length;
+        while (actualLen > 0 && raw[actualLen - 1] == 0) {
+            actualLen--;
+        }
+        return new String(raw, 0, actualLen, StandardCharsets.UTF_8);
+    }
+
     // -------------------------------------------------------------------------
     // Live query/update helpers
     // -------------------------------------------------------------------------
 
     public Result<ExtendedAuditStatus, String> getStatus(int timeoutMs) {
-        if (socket == null) {
-            return Result.failure("AuditManager socket is not initialized");
-        }
-        try (Arena arena = Arena.ofConfined()) {
-            Result<MemorySegment, String> req = buildGetStatusRequest(arena);
-            if (req instanceof Result.Failure<MemorySegment, String>(var err)) {
-                return Result.failure(err);
-            }
-            Result<Long, String> sendRes = socket.send(req.getOrThrow());
-            if (sendRes instanceof Result.Failure<Long, String>(var err)) {
-                return Result.failure(err);
-            }
-            Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(timeoutMs);
-            if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
-                return Result.failure(err);
-            }
-            var datagram = recvRes.getOrThrow();
-            if (datagram.isEmpty()) {
-                return Result.failure("Timed out waiting for AUDIT_GET reply");
-            }
-            return parseStatusReply(datagram.data(), datagram.bytesRead());
-        }
+        return queryMatchingReply(
+            this::buildGetStatusRequest,
+            AUDIT_GET,
+            "AUDIT_GET",
+            ExtendedAuditStatus::fromSegment,
+            timeoutMs
+        );
     }
 
     public Result<Void, String> setStatus(AuditStatus status, int timeoutMs) {
@@ -842,27 +888,74 @@ public final class AuditManager implements AutoCloseable {
     }
 
     public Result<AuditFeatures, String> getFeatures(int timeoutMs) {
+        return queryMatchingReply(
+            this::buildGetFeaturesRequest,
+            AUDIT_GET_FEATURE,
+            "AUDIT_GET_FEATURE",
+            AuditFeatures::fromSegment,
+            timeoutMs
+        );
+    }
+
+    private <T> Result<T, String> queryMatchingReply(
+        java.util.function.Function<Arena, Result<MemorySegment, String>> reqFactory,
+        short expectedType,
+        String replyName,
+        java.util.function.Function<MemorySegment, Result<T, String>> payloadDecoder,
+        int timeoutMs
+    ) {
         if (socket == null) {
             return Result.failure("AuditManager socket is not initialized");
         }
         try (Arena arena = Arena.ofConfined()) {
-            Result<MemorySegment, String> req = buildGetFeaturesRequest(arena);
+            Result<MemorySegment, String> req = reqFactory.apply(arena);
             if (req instanceof Result.Failure<MemorySegment, String>(var err)) {
                 return Result.failure(err);
             }
-            Result<Long, String> sendRes = socket.send(req.getOrThrow());
+            MemorySegment reqMsg = req.getOrThrow();
+            int expectedSeq = (int) NetlinkLayouts.NLMSG_SEQ.get(reqMsg);
+            Result<Long, String> sendRes = socket.send(reqMsg);
             if (sendRes instanceof Result.Failure<Long, String>(var err)) {
                 return Result.failure(err);
             }
-            Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(timeoutMs);
-            if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
-                return Result.failure(err);
+            long deadlineNanos = timeoutMs > 0
+                ? System.nanoTime() + (long) timeoutMs * 1_000_000L
+                : 0L;
+            while (true) {
+                int waitMs = timeoutMs;
+                if (timeoutMs > 0) {
+                    long remNanos = deadlineNanos - System.nanoTime();
+                    if (remNanos <= 0L) {
+                        return Result.failure("Timed out waiting for " + replyName + " reply");
+                    }
+                    waitMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+                }
+                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(waitMs);
+                if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
+                    return Result.failure(err);
+                }
+                var datagram = recvRes.getOrThrow();
+                if (datagram.isEmpty()) {
+                    return Result.failure("Timed out waiting for " + replyName + " reply");
+                }
+                if (datagram.bytesRead() >= NetlinkLayouts.NLMSG_HDRLEN) {
+                    int msgLen = datagram.data().get(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_LEN_OFFSET);
+                    short msgType = datagram.data().get(ValueLayout.JAVA_SHORT_UNALIGNED, NetlinkLayouts.NLMSG_TYPE_OFFSET);
+                    if (isUnicastAuditFrame(datagram.data(), datagram.bytesRead(), msgLen, msgType)) {
+                        continue;
+                    }
+                }
+                Result<T, String> matched = matchReplyInDatagram(
+                    datagram.data(),
+                    datagram.bytesRead(),
+                    expectedType,
+                    expectedSeq,
+                    payloadDecoder
+                );
+                if (matched != null) {
+                    return matched;
+                }
             }
-            var datagram = recvRes.getOrThrow();
-            if (datagram.isEmpty()) {
-                return Result.failure("Timed out waiting for AUDIT_GET_FEATURE reply");
-            }
-            return parseFeaturesReply(datagram.data(), datagram.bytesRead());
         }
     }
 
@@ -875,40 +968,71 @@ public final class AuditManager implements AutoCloseable {
             if (req instanceof Result.Failure<MemorySegment, String>(var err)) {
                 return Result.failure(err);
             }
-            Result<Long, String> sendRes = socket.send(req.getOrThrow());
+            MemorySegment reqMsg = req.getOrThrow();
+            int expectedSeq = (int) NetlinkLayouts.NLMSG_SEQ.get(reqMsg);
+            Result<Long, String> sendRes = socket.send(reqMsg);
             if (sendRes instanceof Result.Failure<Long, String>(var err)) {
                 return Result.failure(err);
             }
             List<AuditRuleData> all = new ArrayList<>();
+            long deadlineNanos = timeoutMs > 0
+                ? System.nanoTime() + (long) timeoutMs * 1_000_000L
+                : 0L;
             while (true) {
-                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(timeoutMs);
+                int waitMs = timeoutMs;
+                if (timeoutMs > 0) {
+                    long remNanos = deadlineNanos - System.nanoTime();
+                    if (remNanos <= 0L) {
+                        return Result.failure(
+                            "Timed out waiting for AUDIT_LIST_RULES completion after " + timeoutMs + " ms"
+                        );
+                    }
+                    waitMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+                }
+                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(waitMs);
                 if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
                     return Result.failure(err);
                 }
                 var datagram = recvRes.getOrThrow();
                 if (datagram.isEmpty()) {
-                    break;
+                    return Result.failure(
+                        "Timed out waiting for AUDIT_LIST_RULES completion after " + timeoutMs + " ms"
+                    );
                 }
-                Result<List<AuditRuleData>, String> batch = parseRulesReply(datagram.data(), datagram.bytesRead());
+                if (datagram.bytesRead() >= NetlinkLayouts.NLMSG_HDRLEN) {
+                    int msgLen = datagram.data().get(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_LEN_OFFSET);
+                    short msgType = datagram.data().get(ValueLayout.JAVA_SHORT_UNALIGNED, NetlinkLayouts.NLMSG_TYPE_OFFSET);
+                    if (isUnicastAuditFrame(datagram.data(), datagram.bytesRead(), msgLen, msgType)) {
+                        continue;
+                    }
+                }
+                Result<List<AuditRuleData>, String> batch =
+                    parseRulesReply(datagram.data(), datagram.bytesRead(), expectedSeq);
                 if (batch instanceof Result.Failure<List<AuditRuleData>, String>(var err)) {
                     return Result.failure(err);
                 }
                 all.addAll(batch.getOrThrow());
-                boolean[] done = { false };
-                NetlinkMessageParser.forEachMessage(datagram.data(), datagram.bytesRead(),
-                    (len, type, flags, seq, pid, payload) -> {
-                        if (type == NetlinkMessageParser.NLMSG_DONE
-                            || (flags & NetlinkLayouts.NLM_F_MULTI) == 0) {
-                            done[0] = true;
-                        }
-                        return true;
-                    });
-                if (done[0]) {
-                    break;
+                if (containsMatchingDone(datagram.data(), datagram.bytesRead(), expectedSeq)) {
+                    return Result.success(Collections.unmodifiableList(all));
                 }
             }
-            return Result.success(Collections.unmodifiableList(all));
         }
+    }
+
+    static boolean containsMatchingDone(MemorySegment data, long bytesRead, int expectedSeq) {
+        boolean[] done = { false };
+        NetlinkMessageParser.forEachMessage(
+            data,
+            bytesRead,
+            (len, type, flags, seq, pid, payload) -> {
+                if (type == NetlinkMessageParser.NLMSG_DONE && seq == expectedSeq) {
+                    done[0] = true;
+                    return false;
+                }
+                return true;
+            }
+        );
+        return done[0];
     }
 
     public Result<List<NetlinkMessageParser.ParsedMessage>, String> parseIncomingStream(

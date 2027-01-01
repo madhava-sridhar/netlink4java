@@ -117,8 +117,10 @@ class OpenVSwitchManagerTest {
         try (OpenVSwitchManager manager = new OpenVSwitchManager(newOfflineGenl(spec));
              Arena arena = Arena.ofConfined()) {
 
-            // Datapath CRUD + stats decode
-            assertTrue(manager.buildCreateDatapath("ovs-system", 1234, 1, arena).isSuccess());
+            // Datapath CRUD + stats decode (including unsigned 32-bit Netlink port IDs with bit 31 set)
+            int highBitNlPid = 0x8000_0042;
+            MemorySegment createdDp = manager.buildCreateDatapath("ovs-system", highBitNlPid, 1, arena).getOrThrow();
+            assertEquals(highBitNlPid, manager.parseDatapaths(createdDp, createdDp.byteSize()).getOrThrow().getFirst().upcallPid());
             assertTrue(manager.buildSetDatapath(7, "ovs-system", 3, arena).isSuccess());
             assertTrue(manager.buildDeleteDatapath(7, "ovs-system", arena).isSuccess());
             assertTrue(manager.buildDumpDatapaths(arena).isSuccess());
@@ -148,9 +150,14 @@ class OpenVSwitchManagerTest {
             assertEquals(1L, dpInfo.nLost());
             assertEquals(42L, dpInfo.nFlows());
 
-            // Vport CRUD + stats decode
-            assertTrue(manager.buildCreateVport(7, "veth0", OpenVSwitchManager.OVS_VPORT_TYPE_NETDEV, 555, null, arena).isSuccess());
-            assertTrue(manager.buildSetVportUpcallPid(7, 2, 777, arena).isSuccess());
+            // Vport CRUD + stats decode (unsigned 32-bit upcallPid preserved; negative portNo rejected)
+            MemorySegment createdVp = manager.buildCreateVport(
+                7, "veth0", OpenVSwitchManager.OVS_VPORT_TYPE_NETDEV, highBitNlPid, null, arena
+            ).getOrThrow();
+            assertEquals(highBitNlPid, manager.parseVports(createdVp, createdVp.byteSize()).getOrThrow().getFirst().upcallPid());
+            MemorySegment setUpcallVp = manager.buildSetVportUpcallPid(7, 2, highBitNlPid, arena).getOrThrow();
+            assertEquals(highBitNlPid, manager.parseVports(setUpcallVp, setUpcallVp.byteSize()).getOrThrow().getFirst().upcallPid());
+            assertTrue(manager.buildSetVportUpcallPid(7, -1, highBitNlPid, arena).isFailure());
             assertTrue(manager.buildGetVportByPortNo(7, 2, arena).isSuccess());
             assertTrue(manager.buildDeleteVportByName(7, "veth0", arena).isSuccess());
             assertTrue(manager.buildDeleteVportByPortNo(7, 2, arena).isSuccess());
@@ -195,13 +202,30 @@ class OpenVSwitchManagerTest {
             assertEquals(16, flowInfo.ufid().length);
             assertEquals(2, flowInfo.keyAttributes().getFirst().asInt());
             assertEquals(3, flowInfo.actionAttributes().getFirst().asInt());
-            assertTrue(manager.buildSetFlow(7, null, null, a -> a.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 4), ufid, true, arena).isSuccess());
+            // NEW requires both key and actions
+            assertTrue(manager.buildAddFlow(7, null, null, a -> a.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 3), ufid, arena).isFailure());
+            assertTrue(manager.buildAddFlow(7, k -> k.attrInt(OpenVSwitchManager.OVS_KEY_ATTR_IN_PORT, 2), null, null, ufid, arena).isFailure());
+            // SET requires key whenever actions are supplied; UFID-only stats clear is allowed
+            assertTrue(manager.buildSetFlow(7, null, null, a -> a.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 4), ufid, true, arena).isFailure());
+            assertTrue(manager.buildSetFlow(7, null, null, null, ufid, true, arena).isSuccess());
+            assertTrue(manager.buildSetFlow(
+                7,
+                k -> k.attrInt(OpenVSwitchManager.OVS_KEY_ATTR_IN_PORT, 2),
+                null,
+                a -> a.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 4),
+                ufid,
+                true,
+                arena
+            ).isSuccess());
             assertTrue(manager.buildGetFlowByUfid(7, ufid, arena).isSuccess());
             assertTrue(manager.buildDeleteFlowByUfid(7, ufid, arena).isSuccess());
             assertTrue(manager.buildDeleteAllFlows(7, arena).isSuccess());
 
-            // Packet execute + upcall decode
+            // Packet execute + upcall decode (OVS_PACKET_ATTR_KEY is mandatory)
             byte[] pkt = new byte[] { 0x45, 0x00, 0x00, 0x28 };
+            assertTrue(manager.buildExecutePacket(
+                7, pkt, null, actions -> actions.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 3), arena
+            ).isFailure());
             MemorySegment execPkt = manager.buildExecutePacket(
                 7,
                 pkt,
@@ -213,6 +237,107 @@ class OpenVSwitchManagerTest {
             assertEquals(OpenVSwitchManager.OVS_PACKET_CMD_EXECUTE, upcall.cmd());
             assertEquals(4, upcall.packetData().length);
             assertEquals(2, upcall.keyAttributes().getFirst().asInt());
+
+            // Dump sequence matching: ignore unrelated sequence, do not complete on standalone ACK
+            int expectedSeq = (int) NetlinkLayouts.NLMSG_SEQ.get(dpReply);
+            var wrongSeqMatch = OpenVSwitchManager.inspectDumpDatagram(dpReply, dpReply.byteSize(), expectedSeq + 99)
+                .getOrThrow();
+            assertEquals(false, wrongSeqMatch.hasMatching());
+            assertTrue(wrongSeqMatch.hasNonMatching());
+            assertEquals(false, wrongSeqMatch.finished());
+
+            // Standalone ACK (NLMSG_ERROR errno=0) must NOT complete the dump
+            MemorySegment ackPayload = arena.allocate(20, 4);
+            ackPayload.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, 0);
+            ackPayload.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 12L, expectedSeq);
+            MemorySegment ackMsg = com.network.netlink.buffer.NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_ERROR)
+                .sequence(expectedSeq)
+                .rawHeader(ackPayload)
+                .build(arena)
+                .getOrThrow();
+            var ackMatch = OpenVSwitchManager.inspectDumpDatagram(ackMsg, ackMsg.byteSize(), expectedSeq).getOrThrow();
+            assertTrue(ackMatch.hasMatching());
+            assertEquals(false, ackMatch.finished());
+
+            // Mixed datagram filters out non-matching sequence frames before decoding
+            MemorySegment unrelatedDp = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_DP_CMD_NEW,
+                (short) 0,
+                99,
+                b -> b.attrString(OpenVSwitchManager.OVS_DP_ATTR_NAME, "other-dp"),
+                arena
+            ).getOrThrow();
+            MemorySegment mixed = com.network.netlink.buffer.NetlinkMessageBuilder.concat(
+                arena, java.util.List.of(unrelatedDp, dpReply)
+            ).getOrThrow();
+            var mixedMatch = OpenVSwitchManager.inspectDumpDatagram(mixed, mixed.byteSize(), expectedSeq).getOrThrow();
+            assertTrue(mixedMatch.hasMatching());
+            assertTrue(mixedMatch.hasNonMatching());
+            assertTrue(mixedMatch.finished());
+
+            MemorySegment filtered = OpenVSwitchManager.filterDatagramBySequence(
+                mixed, mixed.byteSize(), expectedSeq, arena
+            );
+            var filteredDps = manager.parseDatapaths(filtered, filtered.byteSize()).getOrThrow();
+            assertEquals(1, filteredDps.size());
+            assertEquals("ovs-system", filteredDps.getFirst().name());
+
+            // Retained FlowInfo attributes remain valid after source Arena/buffer is overwritten and closed
+            OpenVSwitchManager.FlowInfo detachedFlow;
+            try (Arena scratch = Arena.ofConfined()) {
+                MemorySegment tempFlow = manager.buildAddFlow(
+                    7,
+                    key -> key.attrInt(OpenVSwitchManager.OVS_KEY_ATTR_IN_PORT, 11),
+                    mask -> mask.attrInt(OpenVSwitchManager.OVS_KEY_ATTR_IN_PORT, -1),
+                    actions -> actions.attrInt(OpenVSwitchManager.OVS_ACTION_ATTR_OUTPUT, 22),
+                    ufid,
+                    scratch
+                ).getOrThrow();
+                detachedFlow = manager.parseFlows(tempFlow, tempFlow.byteSize()).getOrThrow().getFirst();
+                tempFlow.fill((byte) 0);
+            }
+            assertEquals(11, detachedFlow.keyAttributes().getFirst().asInt());
+            assertEquals(-1, detachedFlow.maskAttributes().getFirst().asInt());
+            assertEquals(22, detachedFlow.actionAttributes().getFirst().asInt());
+
+            // NLMSG_DONE status propagation and NLM_F_DUMP_INTR rejection
+            MemorySegment zeroStatus = arena.allocate(4, 4);
+            zeroStatus.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, 0);
+            MemorySegment doneOk = com.network.netlink.buffer.NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags(NetlinkLayouts.NLM_F_MULTI)
+                .sequence(expectedSeq)
+                .rawHeader(zeroStatus)
+                .build(arena).getOrThrow();
+            assertTrue(manager.parseDatapaths(doneOk, doneOk.byteSize()).getOrThrow().isEmpty());
+
+            MemorySegment errStatus = arena.allocate(4, 4);
+            errStatus.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, -12);
+            MemorySegment doneErr = com.network.netlink.buffer.NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags(NetlinkLayouts.NLM_F_MULTI)
+                .sequence(expectedSeq)
+                .rawHeader(errStatus)
+                .build(arena).getOrThrow();
+            var doneErrRes = manager.parseDatapaths(doneErr, doneErr.byteSize());
+            assertTrue(doneErrRes.isFailure());
+            if (doneErrRes instanceof Result.Failure<java.util.List<OpenVSwitchManager.DatapathInfo>, String>(var msg)) {
+                assertTrue(msg.contains("-12"), "Expected errno in message: " + msg);
+            }
+
+            MemorySegment doneIntr = com.network.netlink.buffer.NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags((short) (NetlinkLayouts.NLM_F_MULTI | OpenVSwitchManager.NLM_F_DUMP_INTR))
+                .sequence(expectedSeq)
+                .rawHeader(zeroStatus)
+                .build(arena).getOrThrow();
+            assertTrue(manager.parseDatapaths(doneIntr, doneIntr.byteSize()).isFailure());
+
+            MemorySegment dataIntr = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_DP_CMD_NEW,
+                (short) (NetlinkLayouts.NLM_F_MULTI | OpenVSwitchManager.NLM_F_DUMP_INTR),
+                7,
+                b -> b.attrString(OpenVSwitchManager.OVS_DP_ATTR_NAME, "ovs-system"),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parseDatapaths(dataIntr, dataIntr.byteSize()).isFailure());
         }
     }
 

@@ -16,6 +16,7 @@
 
 package com.network.netlink.facade.system;
 
+import com.network.netlink.core.NetlinkSocket;
 import com.network.netlink.util.Result;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -163,6 +164,34 @@ class UeventManagerTest {
         }).isSuccess());
         assertEquals("nvme0n1", seen.get("DEVNAME"));
         assertEquals("disk", seen.get("DEVTYPE"));
+    }
+
+    @Test
+    @DisplayName("should reject truncated or empty received datagrams before parsing")
+    void shouldRejectTruncatedReceivedDatagram() {
+        byte[] raw = ("add@/devices/virtual/net/veth0\0ACTION=add\0SUBSYSTEM=net\0")
+            .getBytes(StandardCharsets.UTF_8);
+
+        try (UeventManager manager = new UeventManager(null);
+             Arena arena = Arena.ofConfined()) {
+
+            MemorySegment seg = arena.allocate(raw.length);
+            MemorySegment.copy(raw, 0, seg, ValueLayout.JAVA_BYTE, 0, raw.length);
+
+            Result<UeventManager.Uevent, String> emptyRes =
+                manager.parseReceivedDatagram(NetlinkSocket.ReceivedDatagram.EMPTY);
+            assertTrue(emptyRes.isFailure());
+
+            Result<UeventManager.Uevent, String> truncatedRes =
+                manager.parseReceivedDatagram(new NetlinkSocket.ReceivedDatagram(seg, raw.length, true));
+            assertTrue(truncatedRes.isFailure());
+
+            Result<UeventManager.Uevent, String> completeRes =
+                manager.parseReceivedDatagram(new NetlinkSocket.ReceivedDatagram(seg, raw.length, false));
+            assertTrue(completeRes.isSuccess());
+            assertEquals("add", completeRes.getOrThrow().action());
+            assertEquals("net", completeRes.getOrThrow().subsystem());
+        }
     }
 
     @Test

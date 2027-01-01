@@ -393,9 +393,15 @@ public final class UeventManager implements AutoCloseable {
         if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
             return Result.failure(err);
         }
-        NetlinkSocket.ReceivedDatagram datagram = recvRes.getOrThrow();
-        if (datagram.isEmpty()) {
+        return parseReceivedDatagram(recvRes.getOrThrow());
+    }
+
+    Result<Uevent, String> parseReceivedDatagram(NetlinkSocket.ReceivedDatagram datagram) {
+        if (datagram == null || datagram.isEmpty()) {
             return Result.failure("Timed out waiting for uevent datagram");
+        }
+        if (datagram.truncated()) {
+            return Result.failure("Received truncated uevent datagram (" + datagram.bytesRead() + " bytes)");
         }
         return parseEvent(datagram.data(), datagram.bytesRead());
     }

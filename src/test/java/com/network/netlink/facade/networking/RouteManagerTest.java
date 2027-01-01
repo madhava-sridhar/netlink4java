@@ -91,13 +91,23 @@ class RouteManagerTest {
             // Address CRUD & validation
             assertTrue(manager.addIpAddress(2, "192.168.1.10", 24).isSuccess());
             assertTrue(manager.addIpAddress(2, "2001:db8::1", 64).isSuccess());
+            assertTrue(manager.addIpAddress(2, "2001:db8::1", 128).isSuccess());
+            assertTrue(manager.deleteIpAddress(2, "2001:db8::1", 128).isSuccess());
             assertTrue(manager.deleteIpAddress(2, "192.168.1.10", 24).isSuccess());
             assertTrue(manager.listAddresses(RtNetlinkHeader.AF_INET).getOrThrow().isEmpty());
+
+            MemorySegment v6HostAddrMsg =
+                manager.buildAddIpAddressRequest(2, "2001:db8::1", 128, arena).getOrThrow();
+            var v6HostAddrs = RouteManager.parseAddresses(v6HostAddrMsg, v6HostAddrMsg.byteSize()).getOrThrow();
+            assertEquals(1, v6HostAddrs.size());
+            assertEquals(128, v6HostAddrs.getFirst().prefixLen());
 
             // Non-blocking literal parsing rejects hostnames, invalid prefixes, and blank strings
             assertTrue(manager.addIpAddress(2, "localhost", 24).isFailure());
             assertTrue(manager.addIpAddress(2, "not.a.valid.ip.address.invalid", 24).isFailure());
             assertTrue(manager.addIpAddress(2, "192.168.1.10", 33).isFailure());
+            assertTrue(manager.addIpAddress(2, "2001:db8::1", 129).isFailure());
+            assertTrue(manager.addIpAddress(2, "2001:db8::1", -1).isFailure());
             assertTrue(manager.addIpAddress(2, "  ", 24).isFailure());
             assertTrue(manager.addIpAddress(2, null, 24).isFailure());
 
@@ -135,6 +145,23 @@ class RouteManagerTest {
             assertEquals(2, routes.getFirst().oifIndex());
             assertEquals(100, routes.getFirst().priority());
             assertEquals(1000, routes.getFirst().table());
+            assertEquals(RtNetlinkHeader.RTPROT_STATIC, routes.getFirst().protocol());
+            assertEquals(RtNetlinkHeader.RT_SCOPE_UNIVERSE, routes.getFirst().scope());
+
+            MemorySegment linkRouteMsg =
+                manager.buildAddRouteRequest("10.2.0.0", 24, null, 2, 0, 254, arena).getOrThrow();
+            var linkRoute = RouteManager.parseRoutes(linkRouteMsg, linkRouteMsg.byteSize()).getOrThrow().getFirst();
+            assertEquals(RtNetlinkHeader.RTPROT_STATIC, linkRoute.protocol());
+            assertEquals(RtNetlinkHeader.RT_SCOPE_LINK, linkRoute.scope());
+
+            // RTM_DELROUTE uses RTPROT_UNSPEC and RT_SCOPE_NOWHERE as delete-filter defaults
+            MemorySegment delRouteMsg =
+                manager.buildDeleteRouteRequest("10.1.0.0", 16, "10.0.0.1", 2, 254, arena).getOrThrow();
+            var delRouteHdr = RtNetlinkHeader.routeFromSegment(
+                NetlinkMessageParser.parseMessages(delRouteMsg, delRouteMsg.byteSize()).getOrThrow().getFirst().payload()
+            ).getOrThrow();
+            assertEquals(RtNetlinkHeader.RTPROT_UNSPEC, delRouteHdr.protocol());
+            assertEquals(RtNetlinkHeader.RT_SCOPE_NOWHERE, delRouteHdr.scope());
 
             // Multicast group helpers fail cleanly without live socket
             assertTrue(manager.subscribeGroup(RouteManager.RTNLGRP_LINK).isFailure());
@@ -276,6 +303,35 @@ class RouteManagerTest {
             assertEquals(0x10, rules.getFirst().fwmark());
             assertEquals(0xFF, rules.getFirst().fwmask());
 
+            // Explicit priority 0 encodes FRA_PRIORITY; null omits FRA_PRIORITY (auto); negative fails
+            RouteManager.PolicyRuleSpec zeroPrioSpec = new RouteManager.PolicyRuleSpec(
+                RtNetlinkHeader.AF_INET, 0, RtNetlinkHeader.FR_ACT_TO_TBL, 254,
+                null, 0, null, 0, null, null, null, null
+            );
+            MemorySegment zeroPrioMsg = manager.buildAddRuleRequest(zeroPrioSpec, arena).getOrThrow();
+            var zeroPrioAttrs = NetlinkMessageParser.parseAttributes(
+                NetlinkMessageParser.parseMessages(zeroPrioMsg, zeroPrioMsg.byteSize()).getOrThrow()
+                    .getFirst().payload().asSlice(RtNetlinkHeader.FIB_RULE_LAYOUT.byteSize())
+            ).getOrThrow();
+            assertTrue(zeroPrioAttrs.stream().anyMatch(
+                a -> a.maskedType() == RouteManager.FRA_PRIORITY && a.asInt() == 0
+            ));
+
+            RouteManager.PolicyRuleSpec autoPrioSpec = new RouteManager.PolicyRuleSpec(
+                RtNetlinkHeader.AF_INET, null, RtNetlinkHeader.FR_ACT_TO_TBL, 254,
+                null, 0, null, 0, null, null, null, null
+            );
+            MemorySegment autoPrioMsg = manager.buildAddRuleRequest(autoPrioSpec, arena).getOrThrow();
+            var autoPrioPayload = NetlinkMessageParser.parseMessages(autoPrioMsg, autoPrioMsg.byteSize()).getOrThrow()
+                .getFirst().payload();
+            assertEquals(RtNetlinkHeader.FIB_RULE_LAYOUT.byteSize(), autoPrioPayload.byteSize());
+
+            RouteManager.PolicyRuleSpec negPrioSpec = new RouteManager.PolicyRuleSpec(
+                RtNetlinkHeader.AF_INET, -1, RtNetlinkHeader.FR_ACT_TO_TBL, 254,
+                null, 0, null, 0, null, null, null, null
+            );
+            assertTrue(manager.buildAddRuleRequest(negPrioSpec, arena).isFailure());
+
             // TC Qdiscs (RTM_NEWQDISC / RTM_DELQDISC / RTM_GETQDISC)
             int qdiscHandle = RtNetlinkHeader.tcMakeHandle(1, 0);
             assertTrue(manager.addQdisc(2, RtNetlinkHeader.TC_H_ROOT, qdiscHandle, "fq_codel", null).isSuccess());
@@ -312,6 +368,142 @@ class RouteManagerTest {
             assertEquals(ingressParent, filters.getFirst().parent());
             assertEquals(RtNetlinkHeader.tcMakeInfo(100, RouteManager.ETH_P_IP), filters.getFirst().info());
             assertEquals("flower", filters.getFirst().kind());
+        }
+    }
+
+    @Test
+    @DisplayName("should propagate nonzero NLMSG_DONE status and reject NLM_F_DUMP_INTR dumps")
+    void shouldHandleNlmsgDoneErrorsAndDumpInterrupts() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment linkHdr = RtNetlinkHeader.linkToSegment(
+                arena, RtNetlinkHeader.AF_UNSPEC, (short) 1, 2, RtNetlinkHeader.IFF_UP, 0
+            ).getOrThrow();
+            MemorySegment linkMsg = NetlinkMessageBuilder.create(RouteManager.RTM_NEWLINK)
+                .flags(NetlinkMessageParser.NLM_F_MULTI)
+                .rawHeader(linkHdr)
+                .attrString(RouteManager.IFLA_IFNAME, "eth0")
+                .build(arena)
+                .getOrThrow();
+
+            // 1. Successful uninterrupted dump ending in NLMSG_DONE with 0 status
+            MemorySegment zeroStatus = arena.allocate(4, 4);
+            zeroStatus.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, 0);
+            MemorySegment doneOk = NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags(NetlinkMessageParser.NLM_F_MULTI)
+                .rawHeader(zeroStatus)
+                .build(arena)
+                .getOrThrow();
+            MemorySegment okDump = NetlinkMessageBuilder.concat(arena, List.of(linkMsg, doneOk)).getOrThrow();
+            List<RouteManager.LinkInfo> okLinks = RouteManager.parseLinks(okDump, okDump.byteSize()).getOrThrow();
+            assertEquals(1, okLinks.size());
+            assertEquals("eth0", okLinks.getFirst().name());
+
+            // 2. Successful uninterrupted dump ending in empty-payload NLMSG_DONE
+            MemorySegment doneEmpty = NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags(NetlinkMessageParser.NLM_F_MULTI)
+                .build(arena)
+                .getOrThrow();
+            MemorySegment emptyDoneDump = NetlinkMessageBuilder.concat(arena, List.of(linkMsg, doneEmpty)).getOrThrow();
+            assertEquals(1, RouteManager.parseLinks(emptyDoneDump, emptyDoneDump.byteSize()).getOrThrow().size());
+
+            // 3. Nonzero NLMSG_DONE status must fail and propagate errno
+            MemorySegment errStatus = arena.allocate(4, 4);
+            errStatus.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, -12);
+            MemorySegment doneErr = NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags(NetlinkMessageParser.NLM_F_MULTI)
+                .rawHeader(errStatus)
+                .build(arena)
+                .getOrThrow();
+            MemorySegment errDump = NetlinkMessageBuilder.concat(arena, List.of(linkMsg, doneErr)).getOrThrow();
+            Result<List<RouteManager.LinkInfo>, String> errRes = RouteManager.parseLinks(errDump, errDump.byteSize());
+            assertTrue(errRes.isFailure());
+            if (errRes instanceof Result.Failure<List<RouteManager.LinkInfo>, String>(var msg)) {
+                assertTrue(msg.contains("-12"), "Expected errno in failure message: " + msg);
+            }
+
+            // 4. NLM_F_DUMP_INTR on NLMSG_DONE must fail
+            MemorySegment doneIntr = NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags((short) (NetlinkMessageParser.NLM_F_MULTI | RouteManager.NLM_F_DUMP_INTR))
+                .rawHeader(zeroStatus)
+                .build(arena)
+                .getOrThrow();
+            MemorySegment intrDoneDump = NetlinkMessageBuilder.concat(arena, List.of(linkMsg, doneIntr)).getOrThrow();
+            assertTrue(RouteManager.parseLinks(intrDoneDump, intrDoneDump.byteSize()).isFailure());
+
+            // 5. NLM_F_DUMP_INTR on a data frame must fail
+            MemorySegment intrLink = NetlinkMessageBuilder.create(RouteManager.RTM_NEWLINK)
+                .flags((short) (NetlinkMessageParser.NLM_F_MULTI | RouteManager.NLM_F_DUMP_INTR))
+                .rawHeader(linkHdr)
+                .attrString(RouteManager.IFLA_IFNAME, "eth0")
+                .build(arena)
+                .getOrThrow();
+            assertTrue(RouteManager.parseLinks(intrLink, intrLink.byteSize()).isFailure());
+        }
+    }
+
+    @Test
+    @DisplayName("should match dump datagrams by sequence and filter unrelated multicast notifications")
+    void shouldDemultiplexDumpFramesBySequence() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment linkHdr = RtNetlinkHeader.linkToSegment(
+                arena, RtNetlinkHeader.AF_UNSPEC, (short) 1, 2, RtNetlinkHeader.IFF_UP, 0
+            ).getOrThrow();
+
+            // Unrelated multicast notification (seq=0, non-multipart) must NOT match or terminate dump
+            MemorySegment mcastNotif = NetlinkMessageBuilder.create(RouteManager.RTM_NEWLINK)
+                .sequence(0)
+                .rawHeader(linkHdr)
+                .attrString(RouteManager.IFLA_IFNAME, "veth_mcast")
+                .build(arena)
+                .getOrThrow();
+            var mcastMatch = RouteManager.inspectDumpDatagram(mcastNotif, mcastNotif.byteSize(), 42).getOrThrow();
+            assertEquals(false, mcastMatch.hasMatching());
+            assertTrue(mcastMatch.hasNonMatching());
+            assertEquals(false, mcastMatch.finished());
+
+            // Matching multipart frame (seq=42, NLM_F_MULTI) matches and does NOT terminate dump
+            MemorySegment dumpChunk = NetlinkMessageBuilder.create(RouteManager.RTM_NEWLINK)
+                .flags(NetlinkMessageParser.NLM_F_MULTI)
+                .sequence(42)
+                .rawHeader(linkHdr)
+                .attrString(RouteManager.IFLA_IFNAME, "eth0")
+                .build(arena)
+                .getOrThrow();
+            var chunkMatch = RouteManager.inspectDumpDatagram(dumpChunk, dumpChunk.byteSize(), 42).getOrThrow();
+            assertTrue(chunkMatch.hasMatching());
+            assertEquals(false, chunkMatch.hasNonMatching());
+            assertEquals(false, chunkMatch.finished());
+
+            // Mixed datagram containing unrelated multicast (seq=0) + matching dump chunk (seq=42)
+            MemorySegment mixed = NetlinkMessageBuilder.concat(arena, List.of(mcastNotif, dumpChunk)).getOrThrow();
+            var mixedMatch = RouteManager.inspectDumpDatagram(mixed, mixed.byteSize(), 42).getOrThrow();
+            assertTrue(mixedMatch.hasMatching());
+            assertTrue(mixedMatch.hasNonMatching());
+            assertEquals(false, mixedMatch.finished());
+
+            MemorySegment filtered = RouteManager.filterDatagramBySequence(mixed, mixed.byteSize(), 42, arena);
+            List<RouteManager.LinkInfo> links = RouteManager.parseLinks(filtered, filtered.byteSize()).getOrThrow();
+            assertEquals(1, links.size());
+            assertEquals("eth0", links.getFirst().name());
+
+            // Matching NLMSG_DONE (seq=42) finishes dump
+            MemorySegment zeroStatus = arena.allocate(4, 4);
+            zeroStatus.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, 0);
+            MemorySegment done42 = NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags(NetlinkMessageParser.NLM_F_MULTI)
+                .sequence(42)
+                .rawHeader(zeroStatus)
+                .build(arena)
+                .getOrThrow();
+            var doneMatch = RouteManager.inspectDumpDatagram(done42, done42.byteSize(), 42).getOrThrow();
+            assertTrue(doneMatch.hasMatching());
+            assertTrue(doneMatch.finished());
+
+            // Unaligned heap byte[] segments decode cleanly across RouteManager parsers
+            byte[] heapLink = new byte[(int) dumpChunk.byteSize() + 1];
+            MemorySegment.copy(dumpChunk, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, heapLink, 1, (int) dumpChunk.byteSize());
+            MemorySegment unalignedLink = MemorySegment.ofArray(heapLink).asSlice(1L, dumpChunk.byteSize());
+            assertEquals("eth0", RouteManager.parseLinks(unalignedLink, unalignedLink.byteSize()).getOrThrow().getFirst().name());
         }
     }
 

@@ -94,6 +94,9 @@ public final class OpenVSwitchManager implements AutoCloseable {
     /** Size of {@code struct ovs_header { int dp_ifindex; }} placed immediately after {@code genlmsghdr}. */
     public static final int OVS_HEADER_LEN = 4;
 
+    /** Netlink dump-interrupted flag ({@code <linux/netlink.h>}). */
+    public static final short NLM_F_DUMP_INTR = 0x0010;
+
     /** Byte size of {@code struct ovs_dp_stats} (4 x u64). */
     public static final int OVS_DP_STATS_LEN = 32;
     /** Byte size of {@code struct ovs_vport_stats} (8 x u64). */
@@ -280,9 +283,6 @@ public final class OpenVSwitchManager implements AutoCloseable {
         if (dpName == null || dpName.isBlank()) {
             return Result.failure("Datapath name must not be blank");
         }
-        if (upcallPid < 0) {
-            return Result.failure("Upcall PID must be non-negative: " + upcallPid);
-        }
         String trimmed = dpName.trim();
         return buildOvsCommand(
             OVS_DP_CMD_NEW,
@@ -384,9 +384,6 @@ public final class OpenVSwitchManager implements AutoCloseable {
         if (vportType <= 0) {
             return Result.failure("Vport type must be positive: " + vportType);
         }
-        if (upcallPid < 0) {
-            return Result.failure("Upcall PID must be non-negative: " + upcallPid);
-        }
         String trimmed = vportName.trim();
         return buildOvsCommand(
             OVS_VPORT_CMD_NEW,
@@ -446,8 +443,8 @@ public final class OpenVSwitchManager implements AutoCloseable {
         if (dpIfIndex <= 0) {
             return Result.failure("Datapath interface index must be positive: " + dpIfIndex);
         }
-        if (portNo < 0 || upcallPid < 0) {
-            return Result.failure("Port number and upcall PID must be non-negative");
+        if (portNo < 0) {
+            return Result.failure("Vport port number must be non-negative: " + portNo);
         }
         return buildOvsCommand(
             OVS_VPORT_CMD_SET,
@@ -539,8 +536,20 @@ public final class OpenVSwitchManager implements AutoCloseable {
         if (dpIfIndex <= 0) {
             return Result.failure("Datapath interface index must be positive: " + dpIfIndex);
         }
-        if (keyConfigurer == null && (ufid == null || ufid.length == 0)) {
-            return Result.failure("Either flow key or UFID must be supplied");
+        if (cmd == OVS_FLOW_CMD_NEW) {
+            if (keyConfigurer == null) {
+                return Result.failure("OVS_FLOW_CMD_NEW requires a flow key");
+            }
+            if (actionsConfigurer == null) {
+                return Result.failure("OVS_FLOW_CMD_NEW requires flow actions");
+            }
+        } else {
+            if (keyConfigurer == null && (ufid == null || ufid.length == 0)) {
+                return Result.failure("Either flow key or UFID must be supplied");
+            }
+            if (actionsConfigurer != null && keyConfigurer == null) {
+                return Result.failure("OVS_FLOW_CMD_SET requires a flow key when actions are supplied");
+            }
         }
         return buildOvsCommand(
             cmd,
@@ -642,6 +651,9 @@ public final class OpenVSwitchManager implements AutoCloseable {
         if (packetBytes == null || packetBytes.length == 0) {
             return Result.failure("Packet bytes must not be null or empty");
         }
+        if (keyConfigurer == null) {
+            return Result.failure("Key configurer must not be null");
+        }
         if (actionsConfigurer == null) {
             return Result.failure("Actions configurer must not be null");
         }
@@ -651,9 +663,7 @@ public final class OpenVSwitchManager implements AutoCloseable {
             dpIfIndex,
             builder -> {
                 builder.attrBytes(OVS_PACKET_ATTR_PACKET, packetBytes);
-                if (keyConfigurer != null) {
-                    builder.attrNested(OVS_PACKET_ATTR_KEY, keyConfigurer);
-                }
+                builder.attrNested(OVS_PACKET_ATTR_KEY, keyConfigurer);
                 builder.attrNested(OVS_PACKET_ATTR_ACTIONS, actionsConfigurer);
             },
             targetArena
@@ -797,17 +807,17 @@ public final class OpenVSwitchManager implements AutoCloseable {
                     case OVS_FLOW_ATTR_TCP_FLAGS -> tcpFlags = Byte.toUnsignedInt(a.asByte());
                     case OVS_FLOW_ATTR_KEY -> {
                         if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var k)) {
-                            keys = k;
+                            keys = detachAttributes(k);
                         }
                     }
                     case OVS_FLOW_ATTR_MASK -> {
                         if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var m)) {
-                            masks = m;
+                            masks = detachAttributes(m);
                         }
                     }
                     case OVS_FLOW_ATTR_ACTIONS -> {
                         if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var act)) {
-                            actions = act;
+                            actions = detachAttributes(act);
                         }
                     }
                     default -> { }
@@ -828,7 +838,7 @@ public final class OpenVSwitchManager implements AutoCloseable {
                     case OVS_PACKET_ATTR_USERDATA -> userData = a.asBytes();
                     case OVS_PACKET_ATTR_KEY -> {
                         if (a.parseNested() instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var k)) {
-                            keys = k;
+                            keys = detachAttributes(k);
                         }
                     }
                     default -> { }
@@ -836,6 +846,22 @@ public final class OpenVSwitchManager implements AutoCloseable {
             }
             return Result.success(new PacketUpcall(dpIfIndex, cmd, packetData, userData, keys));
         });
+    }
+
+    private static List<NetlinkMessageParser.TlvAttribute> detachAttributes(
+        List<NetlinkMessageParser.TlvAttribute> attrs
+    ) {
+        if (attrs.isEmpty()) {
+            return List.of();
+        }
+        List<NetlinkMessageParser.TlvAttribute> detached = new ArrayList<>(attrs.size());
+        for (NetlinkMessageParser.TlvAttribute attr : attrs) {
+            detached.add(new NetlinkMessageParser.TlvAttribute(
+                attr.type(),
+                MemorySegment.ofArray(attr.asBytes())
+            ));
+        }
+        return Collections.unmodifiableList(detached);
     }
 
     // -------------------------------------------------------------------------
@@ -935,8 +961,27 @@ public final class OpenVSwitchManager implements AutoCloseable {
                     }
                     return true;
                 }
-                if (type == NetlinkMessageParser.NLMSG_DONE
-                    || payload == null
+                if (type == NetlinkMessageParser.NLMSG_DONE) {
+                    if (payload != null
+                        && !payload.equals(MemorySegment.NULL)
+                        && payload.byteSize() >= Integer.BYTES) {
+                        int doneStatus = payload.get(ValueLayout.JAVA_INT_UNALIGNED, 0L);
+                        if (doneStatus != 0) {
+                            errorBox.message = "OVS dump failed (NLMSG_DONE): errno=" + doneStatus;
+                            return false;
+                        }
+                    }
+                    if ((flags & NLM_F_DUMP_INTR) != 0) {
+                        errorBox.message = "OVS dump interrupted (NLM_F_DUMP_INTR); retry dump";
+                        return false;
+                    }
+                    return true;
+                }
+                if ((flags & NLM_F_DUMP_INTR) != 0) {
+                    errorBox.message = "OVS dump interrupted (NLM_F_DUMP_INTR); retry dump";
+                    return false;
+                }
+                if (payload == null
                     || payload.equals(MemorySegment.NULL)
                     || payload.byteSize() < minLen) {
                     return true;
@@ -981,39 +1026,202 @@ public final class OpenVSwitchManager implements AutoCloseable {
             if (reqRes instanceof Result.Failure<MemorySegment, String>(var err)) {
                 return Result.failure(err);
             }
-            Result<Long, String> sendRes = sock.send(reqRes.getOrThrow());
+            MemorySegment reqMsg = reqRes.getOrThrow();
+            int expectedSeq = (int) NetlinkLayouts.NLMSG_SEQ.get(reqMsg);
+            Result<Long, String> sendRes = sock.send(reqMsg);
             if (sendRes instanceof Result.Failure<Long, String>(var err)) {
                 return Result.failure(err);
             }
             List<T> all = new ArrayList<>();
+            long deadlineNanos = timeoutMs > 0
+                ? System.nanoTime() + (long) timeoutMs * 1_000_000L
+                : 0L;
             while (true) {
-                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = sock.receive(timeoutMs);
+                int waitMs = timeoutMs;
+                if (timeoutMs > 0) {
+                    long remNanos = deadlineNanos - System.nanoTime();
+                    if (remNanos <= 0L) {
+                        return Result.failure(
+                            "Timed out waiting for OVS dump completion after " + timeoutMs + " ms"
+                        );
+                    }
+                    waitMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+                }
+                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = sock.receive(waitMs);
                 if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
                     return Result.failure(err);
                 }
                 NetlinkSocket.ReceivedDatagram datagram = recvRes.getOrThrow();
                 if (datagram.isEmpty()) {
-                    break;
+                    return Result.failure(
+                        "Timed out waiting for OVS dump completion after " + timeoutMs + " ms"
+                    );
                 }
-                Result<List<T>, String> batch = parser.parse(datagram.data(), datagram.bytesRead());
+                Result<DumpDatagramMatch, String> matchRes =
+                    inspectDumpDatagram(datagram.data(), datagram.bytesRead(), expectedSeq);
+                if (matchRes instanceof Result.Failure<DumpDatagramMatch, String>(var err)) {
+                    return Result.failure(err);
+                }
+                DumpDatagramMatch match = matchRes.getOrThrow();
+                if (!match.hasMatching()) {
+                    continue;
+                }
+                if (timeoutMs > 0) {
+                    deadlineNanos = System.nanoTime() + (long) timeoutMs * 1_000_000L;
+                }
+
+                Result<List<T>, String> batch;
+                if (!match.hasNonMatching()) {
+                    batch = parser.parse(datagram.data(), datagram.bytesRead());
+                } else {
+                    try (Arena filterArena = Arena.ofConfined()) {
+                        MemorySegment filtered = filterDatagramBySequence(
+                            datagram.data(), datagram.bytesRead(), expectedSeq, filterArena
+                        );
+                        batch = parser.parse(filtered, filtered.byteSize());
+                    }
+                }
                 if (batch instanceof Result.Failure<List<T>, String>(var err)) {
+                    if (!match.finished()) {
+                        drainRemainingDumpFrames(sock, expectedSeq, timeoutMs);
+                    }
                     return Result.failure(err);
                 }
                 all.addAll(batch.getOrThrow());
-                boolean[] done = { false };
-                NetlinkMessageParser.forEachMessage(datagram.data(), datagram.bytesRead(),
-                    (len, type, flags, seq, pid, payload) -> {
-                        if (type == NetlinkMessageParser.NLMSG_DONE
-                            || (flags & NetlinkLayouts.NLM_F_MULTI) == 0) {
-                            done[0] = true;
-                        }
-                        return true;
-                    });
-                if (done[0]) {
-                    break;
+                if (match.finished()) {
+                    return Result.success(Collections.unmodifiableList(all));
                 }
             }
-            return Result.success(Collections.unmodifiableList(all));
         }
+    }
+
+    private static void drainRemainingDumpFrames(NetlinkSocket sock, int expectedSeq, int timeoutMs) {
+        long deadlineNanos = timeoutMs > 0
+            ? System.nanoTime() + (long) timeoutMs * 1_000_000L
+            : 0L;
+        while (true) {
+            int waitMs = timeoutMs;
+            if (timeoutMs > 0) {
+                long remNanos = deadlineNanos - System.nanoTime();
+                if (remNanos <= 0L) {
+                    return;
+                }
+                waitMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+            }
+            Result<NetlinkSocket.ReceivedDatagram, String> recvRes = sock.receive(waitMs);
+            if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>) {
+                return;
+            }
+            NetlinkSocket.ReceivedDatagram dg = recvRes.getOrThrow();
+            if (dg.isEmpty()) {
+                return;
+            }
+            Result<DumpDatagramMatch, String> matchRes =
+                inspectDumpDatagram(dg.data(), dg.bytesRead(), expectedSeq);
+            if (matchRes instanceof Result.Failure<DumpDatagramMatch, String>) {
+                return;
+            }
+            DumpDatagramMatch match = matchRes.getOrThrow();
+            if (match.hasMatching() && match.finished()) {
+                return;
+            }
+        }
+    }
+
+    record DumpDatagramMatch(boolean hasMatching, boolean hasNonMatching, boolean finished) {}
+
+    static Result<DumpDatagramMatch, String> inspectDumpDatagram(
+        MemorySegment data,
+        long bytesRead,
+        int expectedSeq
+    ) {
+        final boolean[] state = new boolean[3]; // [hasMatching, hasNonMatching, finished]
+        Result<Void, String> scanRes = NetlinkMessageParser.forEachMessage(
+            data,
+            bytesRead,
+            (len, type, flags, seq, pid, payload) -> {
+                if (matchesExpectedSequence(type, seq, payload, expectedSeq)) {
+                    state[0] = true;
+                    if (type == NetlinkMessageParser.NLMSG_DONE) {
+                        state[2] = true;
+                    } else if (type == NetlinkMessageParser.NLMSG_ERROR) {
+                        // A standalone ACK (errno == 0) must not complete a dump; only a real error terminates it
+                        Result<NetlinkMessageParser.NetlinkError, String> errRes =
+                            NetlinkMessageParser.parseErrorPayload(payload);
+                        if (errRes instanceof Result.Failure<NetlinkMessageParser.NetlinkError, String>
+                            || !errRes.getOrThrow().isAck()) {
+                            state[2] = true;
+                        }
+                    } else if ((flags & NetlinkLayouts.NLM_F_MULTI) == 0) {
+                        state[2] = true;
+                    }
+                } else {
+                    state[1] = true;
+                }
+                return true;
+            }
+        );
+        if (scanRes instanceof Result.Failure<Void, String>(var err)) {
+            return Result.failure(err);
+        }
+        return Result.success(new DumpDatagramMatch(state[0], state[1], state[2]));
+    }
+
+    static MemorySegment filterDatagramBySequence(
+        MemorySegment buffer,
+        long bytesRead,
+        int expectedSeq,
+        Arena targetArena
+    ) {
+        long hdrSize = NetlinkLayouts.NLMSG_HDRLEN;
+        MemorySegment out = targetArena.allocate(NetlinkLayouts.align4(bytesRead), NetlinkLayouts.NLMSG_ALIGNTO);
+        long offset = 0L;
+        long outOffset = 0L;
+        while (offset < bytesRead) {
+            long remaining = bytesRead - offset;
+            if (remaining < hdrSize) {
+                break;
+            }
+            int msgLen = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, offset + NetlinkLayouts.NLMSG_LEN_OFFSET);
+            short msgType = buffer.get(ValueLayout.JAVA_SHORT_UNALIGNED, offset + NetlinkLayouts.NLMSG_TYPE_OFFSET);
+            int msgSeq = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, offset + NetlinkLayouts.NLMSG_SEQ_OFFSET);
+            if (msgLen < hdrSize || msgLen > remaining) {
+                break;
+            }
+            long payloadLen = msgLen - hdrSize;
+            MemorySegment payload = payloadLen > 0
+                ? buffer.asSlice(offset + hdrSize, payloadLen)
+                : MemorySegment.NULL;
+            long alignedStep = NetlinkLayouts.align4((long) msgLen);
+            long copyLen = Math.min(alignedStep, remaining);
+            if (matchesExpectedSequence(msgType, msgSeq, payload, expectedSeq)) {
+                MemorySegment.copy(buffer, offset, out, outOffset, copyLen);
+                outOffset += alignedStep;
+            }
+            if (alignedStep >= remaining) {
+                break;
+            }
+            offset += alignedStep;
+        }
+        return out.asSlice(0L, outOffset);
+    }
+
+    private static boolean matchesExpectedSequence(
+        short type,
+        int seq,
+        MemorySegment payload,
+        int expectedSeq
+    ) {
+        if (seq == expectedSeq) {
+            return true;
+        }
+        if (type == NetlinkMessageParser.NLMSG_ERROR && payload != null && !payload.equals(MemorySegment.NULL)) {
+            Result<NetlinkMessageParser.NetlinkError, String> errRes =
+                NetlinkMessageParser.parseErrorPayload(payload);
+            if (errRes instanceof Result.Success<NetlinkMessageParser.NetlinkError, String>(var nlErr)) {
+                return nlErr.originalSequence() == expectedSeq;
+            }
+        }
+        return false;
     }
 }

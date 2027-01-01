@@ -1065,7 +1065,13 @@ public final class EthtoolManager implements AutoCloseable {
                     errorBox.message = attrErr;
                     return false;
                 }
-                Result<T, String> decoded = decoder.apply(attrsRes.getOrThrow());
+                Result<T, String> decoded;
+                try {
+                    decoded = decoder.apply(attrsRes.getOrThrow());
+                } catch (IndexOutOfBoundsException e) {
+                    errorBox.message = "Malformed ethtool attribute payload: " + e.getMessage();
+                    return false;
+                }
                 if (decoded instanceof Result.Failure<T, String>(var decErr)) {
                     errorBox.message = decErr;
                     return false;

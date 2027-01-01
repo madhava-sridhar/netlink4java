@@ -181,7 +181,7 @@ public final class NftablesManager implements AutoCloseable {
     public static final short NFTA_RULE_CHAIN = 2;
     public static final short NFTA_RULE_HANDLE = 3;
     public static final short NFTA_RULE_EXPRESSIONS = 4;
-    public static final short NFTA_RULE_POSITION = 7;
+    public static final short NFTA_RULE_POSITION = 6;
     public static final short NFTA_LIST_ELEM = 1;
     public static final short NFTA_EXPR_NAME = 1;
     public static final short NFTA_EXPR_DATA = 2;
@@ -195,7 +195,7 @@ public final class NftablesManager implements AutoCloseable {
     public static final short NFTA_SET_DATA_TYPE = 6;
     public static final short NFTA_SET_DATA_LEN = 7;
     public static final short NFTA_SET_ID = 10;
-    public static final short NFTA_SET_HANDLE = 13;
+    public static final short NFTA_SET_HANDLE = 16;
 
     // Set element list & element attributes (<linux/netfilter/nf_tables.h>)
     public static final short NFTA_SET_ELEM_LIST_TABLE = 1;
@@ -341,7 +341,7 @@ public final class NftablesManager implements AutoCloseable {
                 .attrNested(NFTA_IMMEDIATE_DATA, d -> d.attrNested(NFTA_DATA_VERDICT, v -> {
                     v.attrBeInt(NFTA_VERDICT_CODE, verdictCode);
                     if (targetChain != null && !targetChain.isBlank()) {
-                        v.attrString(NFTA_VERDICT_CHAIN, targetChain.trim());
+                        v.attrString(NFTA_VERDICT_CHAIN, targetChain);
                     }
                 }))
             );
@@ -606,7 +606,7 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_TABLE_NAME, tableName.trim())
+            .attrString(NFTA_TABLE_NAME, tableName)
             .build(targetArena);
     }
 
@@ -635,7 +635,7 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_TABLE_NAME, tableName.trim())
+            .attrString(NFTA_TABLE_NAME, tableName)
             .build(targetArena);
     }
 
@@ -648,7 +648,7 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_TABLE_NAME, tableName.trim())
+            .attrString(NFTA_TABLE_NAME, tableName)
             .build(targetArena);
     }
 
@@ -686,6 +686,7 @@ public final class NftablesManager implements AutoCloseable {
             if (!name.isEmpty()) {
                 tables.add(new TableInfo(family, name, flags, use, handle));
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(tables));
     }
@@ -711,8 +712,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_CHAIN_TABLE, tableName.trim())
-            .attrString(NFTA_CHAIN_NAME, chainName.trim())
+            .attrString(NFTA_CHAIN_TABLE, tableName)
+            .attrString(NFTA_CHAIN_NAME, chainName)
             .build(targetArena);
     }
 
@@ -742,15 +743,15 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_CHAIN_TABLE, tableName.trim())
-            .attrString(NFTA_CHAIN_NAME, chainName.trim())
-            .attrString(NFTA_CHAIN_TYPE, chainType.trim())
+            .attrString(NFTA_CHAIN_TABLE, tableName)
+            .attrString(NFTA_CHAIN_NAME, chainName)
+            .attrString(NFTA_CHAIN_TYPE, chainType)
             .attrBeInt(NFTA_CHAIN_POLICY, policy)
             .attrNested(NFTA_CHAIN_HOOK, h -> {
                 h.attrBeInt(NFTA_HOOK_HOOKNUM, hook.hookNum());
                 h.attrBeInt(NFTA_HOOK_PRIORITY, hook.priority());
                 if (hook.device() != null && !hook.device().isBlank()) {
-                    h.attrString(NFTA_HOOK_DEV, hook.device().trim());
+                    h.attrString(NFTA_HOOK_DEV, hook.device());
                 }
             })
             .build(targetArena);
@@ -780,7 +781,7 @@ public final class NftablesManager implements AutoCloseable {
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0);
         if (tableName != null && !tableName.isBlank()) {
-            builder.attrString(NFTA_CHAIN_TABLE, tableName.trim());
+            builder.attrString(NFTA_CHAIN_TABLE, tableName);
         }
         return builder.build(targetArena);
     }
@@ -802,8 +803,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_CHAIN_TABLE, tableName.trim())
-            .attrString(NFTA_CHAIN_NAME, chainName.trim())
+            .attrString(NFTA_CHAIN_TABLE, tableName)
+            .attrString(NFTA_CHAIN_NAME, chainName)
             .build(targetArena);
     }
 
@@ -842,13 +843,14 @@ public final class NftablesManager implements AutoCloseable {
                     }
                     case NFTA_CHAIN_HOOK -> {
                         Result<List<NetlinkMessageParser.TlvAttribute>, String> hookAttrs = attr.parseNested();
-                        if (hookAttrs instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var hs)) {
-                            for (NetlinkMessageParser.TlvAttribute ha : hs) {
-                                if (ha.maskedType() == NFTA_HOOK_HOOKNUM && ha.value().byteSize() >= Integer.BYTES) {
-                                    hookNum = ha.asBeInt();
-                                } else if (ha.maskedType() == NFTA_HOOK_PRIORITY && ha.value().byteSize() >= Integer.BYTES) {
-                                    priority = ha.asBeInt();
-                                }
+                        if (hookAttrs instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                            return err;
+                        }
+                        for (NetlinkMessageParser.TlvAttribute ha : hookAttrs.getOrThrow()) {
+                            if (ha.maskedType() == NFTA_HOOK_HOOKNUM && ha.value().byteSize() >= Integer.BYTES) {
+                                hookNum = ha.asBeInt();
+                            } else if (ha.maskedType() == NFTA_HOOK_PRIORITY && ha.value().byteSize() >= Integer.BYTES) {
+                                priority = ha.asBeInt();
                             }
                         }
                     }
@@ -859,6 +861,7 @@ public final class NftablesManager implements AutoCloseable {
             if (!name.isEmpty()) {
                 chains.add(new ChainInfo(family, table, name, handle, type, hookNum, priority, policy, use));
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(chains));
     }
@@ -893,12 +896,12 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_RULE_TABLE, tableName.trim())
-            .attrString(NFTA_RULE_CHAIN, chainName.trim())
+            .attrString(NFTA_RULE_TABLE, tableName)
+            .attrString(NFTA_RULE_CHAIN, chainName)
             .attrNested(NFTA_RULE_EXPRESSIONS, list -> {
                 for (RuleExpression expr : expressions) {
                     list.attrNested(NFTA_LIST_ELEM, elem -> {
-                        elem.attrString(NFTA_EXPR_NAME, expr.name().trim());
+                        elem.attrString(NFTA_EXPR_NAME, expr.name());
                         if (expr.dataConfigurer() != null) {
                             elem.attrNested(NFTA_EXPR_DATA, expr.dataConfigurer());
                         }
@@ -931,10 +934,10 @@ public final class NftablesManager implements AutoCloseable {
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0);
         if (tableName != null && !tableName.isBlank()) {
-            builder.attrString(NFTA_RULE_TABLE, tableName.trim());
+            builder.attrString(NFTA_RULE_TABLE, tableName);
         }
         if (chainName != null && !chainName.isBlank()) {
-            builder.attrString(NFTA_RULE_CHAIN, chainName.trim());
+            builder.attrString(NFTA_RULE_CHAIN, chainName);
         }
         return builder.build(targetArena);
     }
@@ -960,8 +963,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_RULE_TABLE, tableName.trim())
-            .attrString(NFTA_RULE_CHAIN, chainName.trim())
+            .attrString(NFTA_RULE_TABLE, tableName)
+            .attrString(NFTA_RULE_CHAIN, chainName)
             .attrBeLong(NFTA_RULE_HANDLE, ruleHandle)
             .build(targetArena);
     }
@@ -995,15 +998,17 @@ public final class NftablesManager implements AutoCloseable {
                     }
                     case NFTA_RULE_EXPRESSIONS -> {
                         Result<List<NetlinkMessageParser.TlvAttribute>, String> listElems = attr.parseNested();
-                        if (listElems instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var elems)) {
-                            for (NetlinkMessageParser.TlvAttribute elem : elems) {
-                                Result<List<NetlinkMessageParser.TlvAttribute>, String> fields = elem.parseNested();
-                                if (fields instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var fs)) {
-                                    for (NetlinkMessageParser.TlvAttribute f : fs) {
-                                        if (f.maskedType() == NFTA_EXPR_NAME) {
-                                            exprNames.add(f.asCString());
-                                        }
-                                    }
+                        if (listElems instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                            return err;
+                        }
+                        for (NetlinkMessageParser.TlvAttribute elem : listElems.getOrThrow()) {
+                            Result<List<NetlinkMessageParser.TlvAttribute>, String> fields = elem.parseNested();
+                            if (fields instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                                return err;
+                            }
+                            for (NetlinkMessageParser.TlvAttribute f : fields.getOrThrow()) {
+                                if (f.maskedType() == NFTA_EXPR_NAME) {
+                                    exprNames.add(f.asCString());
                                 }
                             }
                         }
@@ -1015,6 +1020,7 @@ public final class NftablesManager implements AutoCloseable {
             if (!table.isEmpty() || !chain.isEmpty()) {
                 rules.add(new RuleInfo(family, table, chain, handle, Collections.unmodifiableList(exprNames)));
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(rules));
     }
@@ -1047,8 +1053,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_SET_TABLE, tableName.trim())
-            .attrString(NFTA_SET_NAME, setName.trim())
+            .attrString(NFTA_SET_TABLE, tableName)
+            .attrString(NFTA_SET_NAME, setName)
             .attrBeInt(NFTA_SET_KEY_TYPE, keyType)
             .attrBeInt(NFTA_SET_KEY_LEN, keyLen)
             .attrBeInt(NFTA_SET_ID, setId);
@@ -1079,7 +1085,7 @@ public final class NftablesManager implements AutoCloseable {
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0);
         if (tableName != null && !tableName.isBlank()) {
-            builder.attrString(NFTA_SET_TABLE, tableName.trim());
+            builder.attrString(NFTA_SET_TABLE, tableName);
         }
         return builder.build(targetArena);
     }
@@ -1101,8 +1107,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_SET_TABLE, tableName.trim())
-            .attrString(NFTA_SET_NAME, setName.trim())
+            .attrString(NFTA_SET_TABLE, tableName)
+            .attrString(NFTA_SET_NAME, setName)
             .build(targetArena);
     }
 
@@ -1146,6 +1152,7 @@ public final class NftablesManager implements AutoCloseable {
             if (!name.isEmpty()) {
                 sets.add(new SetInfo(family, table, name, flags, keyType, keyLen, handle));
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(sets));
     }
@@ -1218,8 +1225,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_SET_ELEM_LIST_TABLE, tableName.trim())
-            .attrString(NFTA_SET_ELEM_LIST_SET, setName.trim())
+            .attrString(NFTA_SET_ELEM_LIST_TABLE, tableName)
+            .attrString(NFTA_SET_ELEM_LIST_SET, setName)
             .attrNested(NFTA_SET_ELEM_LIST_ELEMENTS, list -> {
                 for (SetElement elem : elements) {
                     list.attrNested(NFTA_LIST_ELEM, e -> {
@@ -1279,8 +1286,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_SET_ELEM_LIST_TABLE, tableName.trim())
-            .attrString(NFTA_SET_ELEM_LIST_SET, setName.trim())
+            .attrString(NFTA_SET_ELEM_LIST_TABLE, tableName)
+            .attrString(NFTA_SET_ELEM_LIST_SET, setName)
             .build(targetArena);
     }
 
@@ -1299,49 +1306,65 @@ public final class NftablesManager implements AutoCloseable {
                     continue;
                 }
                 Result<List<NetlinkMessageParser.TlvAttribute>, String> listRes = attr.parseNested();
-                if (listRes instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var items)) {
-                    for (NetlinkMessageParser.TlvAttribute item : items) {
-                        Result<List<NetlinkMessageParser.TlvAttribute>, String> fieldsRes = item.parseNested();
-                        if (fieldsRes instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var fields)) {
-                            byte[] key = new byte[0];
-                            byte[] data = new byte[0];
-                            int flags = 0;
-                            long timeout = 0L;
-                            for (NetlinkMessageParser.TlvAttribute f : fields) {
-                                switch (f.maskedType()) {
-                                    case NFTA_SET_ELEM_KEY -> key = extractNftDataValue(f);
-                                    case NFTA_SET_ELEM_DATA -> data = extractNftDataValue(f);
-                                    case NFTA_SET_ELEM_FLAGS -> {
-                                        if (f.value().byteSize() >= Integer.BYTES) flags = f.asBeInt();
-                                    }
-                                    case NFTA_SET_ELEM_TIMEOUT -> {
-                                        if (f.value().byteSize() >= Long.BYTES) timeout = f.asBeLong();
-                                    }
-                                    default -> {
-                                    }
+                if (listRes instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                    return err;
+                }
+                for (NetlinkMessageParser.TlvAttribute item : listRes.getOrThrow()) {
+                    Result<List<NetlinkMessageParser.TlvAttribute>, String> fieldsRes = item.parseNested();
+                    if (fieldsRes instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                        return err;
+                    }
+                    byte[] key = new byte[0];
+                    byte[] data = new byte[0];
+                    int flags = 0;
+                    long timeout = 0L;
+                    for (NetlinkMessageParser.TlvAttribute f : fieldsRes.getOrThrow()) {
+                        switch (f.maskedType()) {
+                            case NFTA_SET_ELEM_KEY -> {
+                                Result<byte[], String> keyRes = extractNftDataValue(f);
+                                if (keyRes instanceof Result.Failure<byte[], String>(var err)) {
+                                    return err;
                                 }
+                                key = keyRes.getOrThrow();
                             }
-                            if (key.length > 0) {
-                                elements.add(new SetElement(key, data, flags, timeout));
+                            case NFTA_SET_ELEM_DATA -> {
+                                Result<byte[], String> dataRes = extractNftDataValue(f);
+                                if (dataRes instanceof Result.Failure<byte[], String>(var err)) {
+                                    return err;
+                                }
+                                data = dataRes.getOrThrow();
+                            }
+                            case NFTA_SET_ELEM_FLAGS -> {
+                                if (f.value().byteSize() >= Integer.BYTES) flags = f.asBeInt();
+                            }
+                            case NFTA_SET_ELEM_TIMEOUT -> {
+                                if (f.value().byteSize() >= Long.BYTES) timeout = f.asBeLong();
+                            }
+                            default -> {
                             }
                         }
                     }
+                    if (key.length > 0) {
+                        elements.add(new SetElement(key, data, flags, timeout));
+                    }
                 }
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(elements));
     }
 
-    private static byte[] extractNftDataValue(NetlinkMessageParser.TlvAttribute container) {
+    private static Result<byte[], String> extractNftDataValue(NetlinkMessageParser.TlvAttribute container) {
         Result<List<NetlinkMessageParser.TlvAttribute>, String> nested = container.parseNested();
-        if (nested instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var list)) {
-            for (NetlinkMessageParser.TlvAttribute attr : list) {
-                if (attr.maskedType() == NFTA_DATA_VALUE) {
-                    return attr.asBytes();
-                }
+        if (nested instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+            return Result.failure(err);
+        }
+        for (NetlinkMessageParser.TlvAttribute attr : nested.getOrThrow()) {
+            if (attr.maskedType() == NFTA_DATA_VALUE) {
+                return Result.success(attr.asBytes());
             }
         }
-        return new byte[0];
+        return Result.success(new byte[0]);
     }
 
     // =========================================================================
@@ -1370,8 +1393,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_OBJ_TABLE, tableName.trim())
-            .attrString(NFTA_OBJ_NAME, objectName.trim())
+            .attrString(NFTA_OBJ_TABLE, tableName)
+            .attrString(NFTA_OBJ_NAME, objectName)
             .attrBeInt(NFTA_OBJ_TYPE, objectType);
         if (dataConfigurer != null) {
             builder.attrNested(NFTA_OBJ_DATA, dataConfigurer);
@@ -1423,7 +1446,7 @@ public final class NftablesManager implements AutoCloseable {
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0);
         if (tableName != null && !tableName.isBlank()) {
-            builder.attrString(NFTA_OBJ_TABLE, tableName.trim());
+            builder.attrString(NFTA_OBJ_TABLE, tableName);
         }
         if (objectType > 0) {
             builder.attrBeInt(NFTA_OBJ_TYPE, objectType);
@@ -1452,8 +1475,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_OBJ_TABLE, tableName.trim())
-            .attrString(NFTA_OBJ_NAME, objectName.trim())
+            .attrString(NFTA_OBJ_TABLE, tableName)
+            .attrString(NFTA_OBJ_NAME, objectName)
             .attrBeInt(NFTA_OBJ_TYPE, objectType)
             .build(targetArena);
     }
@@ -1481,6 +1504,7 @@ public final class NftablesManager implements AutoCloseable {
             int use = 0;
             long packets = 0L;
             long bytes = 0L;
+            NetlinkMessageParser.TlvAttribute dataAttr = null;
             for (NetlinkMessageParser.TlvAttribute attr : attrs) {
                 switch (attr.maskedType()) {
                     case NFTA_OBJ_TABLE -> table = attr.asCString();
@@ -1494,25 +1518,28 @@ public final class NftablesManager implements AutoCloseable {
                     case NFTA_OBJ_USE -> {
                         if (attr.value().byteSize() >= Integer.BYTES) use = attr.asBeInt();
                     }
-                    case NFTA_OBJ_DATA -> {
-                        Result<List<NetlinkMessageParser.TlvAttribute>, String> dataRes = attr.parseNested();
-                        if (dataRes instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var ds)) {
-                            for (NetlinkMessageParser.TlvAttribute d : ds) {
-                                if (d.maskedType() == NFTA_COUNTER_PACKETS && d.value().byteSize() >= Long.BYTES) {
-                                    packets = d.asBeLong();
-                                } else if (d.maskedType() == NFTA_COUNTER_BYTES && d.value().byteSize() >= Long.BYTES) {
-                                    bytes = d.asBeLong();
-                                }
-                            }
-                        }
-                    }
+                    case NFTA_OBJ_DATA -> dataAttr = attr;
                     default -> {
+                    }
+                }
+            }
+            if (dataAttr != null && type == NFT_OBJECT_COUNTER) {
+                Result<List<NetlinkMessageParser.TlvAttribute>, String> dataRes = dataAttr.parseNested();
+                if (dataRes instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                    return err;
+                }
+                for (NetlinkMessageParser.TlvAttribute d : dataRes.getOrThrow()) {
+                    if (d.maskedType() == NFTA_COUNTER_PACKETS && d.value().byteSize() >= Long.BYTES) {
+                        packets = d.asBeLong();
+                    } else if (d.maskedType() == NFTA_COUNTER_BYTES && d.value().byteSize() >= Long.BYTES) {
+                        bytes = d.asBeLong();
                     }
                 }
             }
             if (!name.isEmpty()) {
                 objects.add(new ObjectInfo(family, table, name, type, handle, use, packets, bytes));
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(objects));
     }
@@ -1551,14 +1578,14 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_FLOWTABLE_TABLE, tableName.trim())
-            .attrString(NFTA_FLOWTABLE_NAME, flowtableName.trim())
+            .attrString(NFTA_FLOWTABLE_TABLE, tableName)
+            .attrString(NFTA_FLOWTABLE_NAME, flowtableName)
             .attrNested(NFTA_FLOWTABLE_HOOK, h -> {
                 h.attrBeInt(NFTA_FLOWTABLE_HOOK_NUM, hookNum);
                 h.attrBeInt(NFTA_FLOWTABLE_HOOK_PRIORITY, priority);
                 h.attrNested(NFTA_FLOWTABLE_HOOK_DEVS, devs -> {
                     for (String dev : devices) {
-                        devs.attrString(NFTA_DEVICE_NAME, dev.trim());
+                        devs.attrString(NFTA_DEVICE_NAME, dev);
                     }
                 });
             });
@@ -1594,7 +1621,7 @@ public final class NftablesManager implements AutoCloseable {
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0);
         if (tableName != null && !tableName.isBlank()) {
-            builder.attrString(NFTA_FLOWTABLE_TABLE, tableName.trim());
+            builder.attrString(NFTA_FLOWTABLE_TABLE, tableName);
         }
         return builder.build(targetArena);
     }
@@ -1616,8 +1643,8 @@ public final class NftablesManager implements AutoCloseable {
             .sequence(sequence.getAndIncrement())
             .portId(0)
             .nfgenHeader(family, NetlinkLayouts.NFNETLINK_V0, (short) 0)
-            .attrString(NFTA_FLOWTABLE_TABLE, tableName.trim())
-            .attrString(NFTA_FLOWTABLE_NAME, flowtableName.trim())
+            .attrString(NFTA_FLOWTABLE_TABLE, tableName)
+            .attrString(NFTA_FLOWTABLE_NAME, flowtableName)
             .build(targetArena);
     }
 
@@ -1660,27 +1687,29 @@ public final class NftablesManager implements AutoCloseable {
                     }
                     case NFTA_FLOWTABLE_HOOK -> {
                         Result<List<NetlinkMessageParser.TlvAttribute>, String> hookRes = attr.parseNested();
-                        if (hookRes instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var hs)) {
-                            for (NetlinkMessageParser.TlvAttribute h : hs) {
-                                switch (h.maskedType()) {
-                                    case NFTA_FLOWTABLE_HOOK_NUM -> {
-                                        if (h.value().byteSize() >= Integer.BYTES) hookNum = h.asBeInt();
+                        if (hookRes instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                            return err;
+                        }
+                        for (NetlinkMessageParser.TlvAttribute h : hookRes.getOrThrow()) {
+                            switch (h.maskedType()) {
+                                case NFTA_FLOWTABLE_HOOK_NUM -> {
+                                    if (h.value().byteSize() >= Integer.BYTES) hookNum = h.asBeInt();
+                                }
+                                case NFTA_FLOWTABLE_HOOK_PRIORITY -> {
+                                    if (h.value().byteSize() >= Integer.BYTES) priority = h.asBeInt();
+                                }
+                                case NFTA_FLOWTABLE_HOOK_DEVS -> {
+                                    Result<List<NetlinkMessageParser.TlvAttribute>, String> devRes = h.parseNested();
+                                    if (devRes instanceof Result.Failure<List<NetlinkMessageParser.TlvAttribute>, String>(var err)) {
+                                        return err;
                                     }
-                                    case NFTA_FLOWTABLE_HOOK_PRIORITY -> {
-                                        if (h.value().byteSize() >= Integer.BYTES) priority = h.asBeInt();
-                                    }
-                                    case NFTA_FLOWTABLE_HOOK_DEVS -> {
-                                        Result<List<NetlinkMessageParser.TlvAttribute>, String> devRes = h.parseNested();
-                                        if (devRes instanceof Result.Success<List<NetlinkMessageParser.TlvAttribute>, String>(var ds)) {
-                                            for (NetlinkMessageParser.TlvAttribute d : ds) {
-                                                if (d.maskedType() == NFTA_DEVICE_NAME) {
-                                                    devices.add(d.asCString());
-                                                }
-                                            }
+                                    for (NetlinkMessageParser.TlvAttribute d : devRes.getOrThrow()) {
+                                        if (d.maskedType() == NFTA_DEVICE_NAME) {
+                                            devices.add(d.asCString());
                                         }
                                     }
-                                    default -> {
-                                    }
+                                }
+                                default -> {
                                 }
                             }
                         }
@@ -1694,6 +1723,7 @@ public final class NftablesManager implements AutoCloseable {
                     family, table, name, handle, hookNum, priority, flags, use, Collections.unmodifiableList(devices)
                 ));
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(flowtables));
     }
@@ -1760,6 +1790,7 @@ public final class NftablesManager implements AutoCloseable {
             if (genId != null) {
                 gens.add(new GenerationInfo(genId, pid, procName));
             }
+            return null;
         });
         return res.map(ignored -> Collections.unmodifiableList(gens));
     }
@@ -1770,7 +1801,7 @@ public final class NftablesManager implements AutoCloseable {
 
     @FunctionalInterface
     private interface NftMessageHandler {
-        void onMessage(byte family, List<NetlinkMessageParser.TlvAttribute> attrs);
+        String onMessage(byte family, List<NetlinkMessageParser.TlvAttribute> attrs);
     }
 
     @FunctionalInterface
@@ -1795,14 +1826,24 @@ public final class NftablesManager implements AutoCloseable {
                 return Result.failure(err);
             }
             List<T> all = new ArrayList<>();
+            long deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
             while (true) {
-                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(DEFAULT_DUMP_TIMEOUT_MS);
+                long remNanos = deadlineNanos - System.nanoTime();
+                if (remNanos <= 0L) {
+                    return Result.failure(
+                        "Timed out waiting for nf_tables dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
+                    );
+                }
+                int remainingMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(remainingMs);
                 if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
                     return Result.failure(err);
                 }
                 NetlinkSocket.ReceivedDatagram dg = recvRes.getOrThrow();
                 if (dg.isEmpty()) {
-                    break;
+                    return Result.failure(
+                        "Timed out waiting for nf_tables dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
+                    );
                 }
                 Result<List<T>, String> parsed = chunkParser.parse(dg.data(), dg.bytesRead());
                 if (parsed instanceof Result.Failure<List<T>, String>(var err)) {
@@ -1810,10 +1851,9 @@ public final class NftablesManager implements AutoCloseable {
                 }
                 all.addAll(parsed.getOrThrow());
                 if (containsDoneOrSingleNonMultipart(dg.data(), dg.bytesRead())) {
-                    break;
+                    return Result.success(Collections.unmodifiableList(all));
                 }
             }
-            return Result.success(Collections.unmodifiableList(all));
         }
     }
 
@@ -1877,7 +1917,11 @@ public final class NftablesManager implements AutoCloseable {
                     errorBox.message = attrErr;
                     return false;
                 }
-                handler.onMessage(family, attrsRes.getOrThrow());
+                String err = handler.onMessage(family, attrsRes.getOrThrow());
+                if (err != null) {
+                    errorBox.message = err;
+                    return false;
+                }
                 return true;
             }
         );

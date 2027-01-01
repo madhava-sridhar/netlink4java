@@ -44,6 +44,7 @@ public final class RtNetlinkHeader {
     public static final byte RT_SCOPE_UNIVERSE = 0;
     public static final byte RT_SCOPE_LINK = (byte) 253;
     public static final byte RT_SCOPE_HOST = (byte) 254;
+    public static final byte RT_SCOPE_NOWHERE = (byte) 255;
     public static final byte RTN_UNSPEC = 0;
     public static final byte RTN_UNICAST = 1;
 
@@ -79,10 +80,10 @@ public final class RtNetlinkHeader {
     public static final StructLayout IFINFO_LAYOUT = MemoryLayout.structLayout(
         ValueLayout.JAVA_BYTE.withName("ifi_family"),
         ValueLayout.JAVA_BYTE.withName("ifi_pad"),
-        ValueLayout.JAVA_SHORT.withByteAlignment(2).withName("ifi_type"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("ifi_index"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("ifi_flags"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("ifi_change")
+        ValueLayout.JAVA_SHORT_UNALIGNED.withName("ifi_type"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("ifi_index"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("ifi_flags"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("ifi_change")
     );
 
     public static final VarHandle IFI_FAMILY = MethodHandles.insertCoordinates(
@@ -104,7 +105,7 @@ public final class RtNetlinkHeader {
         ValueLayout.JAVA_BYTE.withName("ifa_prefixlen"),
         ValueLayout.JAVA_BYTE.withName("ifa_flags"),
         ValueLayout.JAVA_BYTE.withName("ifa_scope"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("ifa_index")
+        ValueLayout.JAVA_INT_UNALIGNED.withName("ifa_index")
     );
 
     public static final VarHandle IFA_FAMILY = MethodHandles.insertCoordinates(
@@ -128,7 +129,7 @@ public final class RtNetlinkHeader {
         ValueLayout.JAVA_BYTE.withName("rtm_protocol"),
         ValueLayout.JAVA_BYTE.withName("rtm_scope"),
         ValueLayout.JAVA_BYTE.withName("rtm_type"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("rtm_flags")
+        ValueLayout.JAVA_INT_UNALIGNED.withName("rtm_flags")
     );
 
     public static final VarHandle RTM_FAMILY = MethodHandles.insertCoordinates(
@@ -154,9 +155,9 @@ public final class RtNetlinkHeader {
     public static final StructLayout NDMSG_LAYOUT = MemoryLayout.structLayout(
         ValueLayout.JAVA_BYTE.withName("ndm_family"),
         ValueLayout.JAVA_BYTE.withName("ndm_pad1"),
-        ValueLayout.JAVA_SHORT.withByteAlignment(2).withName("ndm_pad2"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("ndm_ifindex"),
-        ValueLayout.JAVA_SHORT.withByteAlignment(2).withName("ndm_state"),
+        ValueLayout.JAVA_SHORT_UNALIGNED.withName("ndm_pad2"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("ndm_ifindex"),
+        ValueLayout.JAVA_SHORT_UNALIGNED.withName("ndm_state"),
         ValueLayout.JAVA_BYTE.withName("ndm_flags"),
         ValueLayout.JAVA_BYTE.withName("ndm_type")
     );
@@ -182,7 +183,7 @@ public final class RtNetlinkHeader {
         ValueLayout.JAVA_BYTE.withName("res1"),
         ValueLayout.JAVA_BYTE.withName("res2"),
         ValueLayout.JAVA_BYTE.withName("action"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("flags")
+        ValueLayout.JAVA_INT_UNALIGNED.withName("flags")
     );
 
     public static final VarHandle FIB_FAMILY = MethodHandles.insertCoordinates(
@@ -204,11 +205,11 @@ public final class RtNetlinkHeader {
     public static final StructLayout TCMSG_LAYOUT = MemoryLayout.structLayout(
         ValueLayout.JAVA_BYTE.withName("tcm_family"),
         ValueLayout.JAVA_BYTE.withName("tcm_pad1"),
-        ValueLayout.JAVA_SHORT.withByteAlignment(2).withName("tcm_pad2"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("tcm_ifindex"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("tcm_handle"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("tcm_parent"),
-        ValueLayout.JAVA_INT.withByteAlignment(4).withName("tcm_info")
+        ValueLayout.JAVA_SHORT_UNALIGNED.withName("tcm_pad2"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("tcm_ifindex"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("tcm_handle"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("tcm_parent"),
+        ValueLayout.JAVA_INT_UNALIGNED.withName("tcm_info")
     );
 
     public static final VarHandle TCM_FAMILY = MethodHandles.insertCoordinates(
@@ -336,16 +337,28 @@ public final class RtNetlinkHeader {
         byte scope,
         int index
     ) {
+        return addressToSegment(arena, family, Byte.toUnsignedInt(prefixLen), flags, scope, index);
+    }
+
+    public static Result<MemorySegment, String> addressToSegment(
+        Arena arena,
+        byte family,
+        int prefixLen,
+        byte flags,
+        byte scope,
+        int index
+    ) {
         if (arena == null) {
             return Result.failure("Arena must not be null");
         }
-        if (prefixLen < 0) {
-            return Result.failure("Prefix length must not be negative: " + prefixLen);
+        int maxPrefix = family == AF_INET ? 32 : 128;
+        if (prefixLen < 0 || prefixLen > maxPrefix) {
+            return Result.failure("Prefix length out of range (0.." + maxPrefix + "): " + prefixLen);
         }
         try {
             MemorySegment seg = arena.allocate(IFADDR_LAYOUT.byteSize(), NetlinkLayouts.NLMSG_ALIGNTO);
             IFA_FAMILY.set(seg, family);
-            IFA_PREFIXLEN.set(seg, prefixLen);
+            IFA_PREFIXLEN.set(seg, (byte) prefixLen);
             IFA_FLAGS.set(seg, flags);
             IFA_SCOPE.set(seg, scope);
             IFA_INDEX.set(seg, index);

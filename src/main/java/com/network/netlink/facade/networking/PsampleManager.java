@@ -24,6 +24,7 @@ import com.network.netlink.protocol.generic.GenericNetlinkManager;
 import com.network.netlink.util.Result;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -93,22 +94,23 @@ public final class PsampleManager implements AutoCloseable {
     public static final byte PSAMPLE_CMD_NEW_GROUP = 2;
     public static final byte PSAMPLE_CMD_DEL_GROUP = 3;
 
-    public static final short PSAMPLE_ATTR_IIFINDEX = 1;
-    public static final short PSAMPLE_ATTR_OIFINDEX = 2;
-    public static final short PSAMPLE_ATTR_ORIGSIZE = 3;
-    public static final short PSAMPLE_ATTR_SAMPLE_GROUP = 4;
-    public static final short PSAMPLE_ATTR_GROUP_SEQ = 5;
-    public static final short PSAMPLE_ATTR_SAMPLE_RATE = 6;
-    public static final short PSAMPLE_ATTR_DATA = 7;
-    public static final short PSAMPLE_ATTR_GROUP_REFCOUNT = 8;
-    public static final short PSAMPLE_ATTR_TUNNEL = 9;
-    public static final short PSAMPLE_ATTR_PAD = 10;
-    public static final short PSAMPLE_ATTR_OUT_TC = 11;
-    public static final short PSAMPLE_ATTR_OUT_TC_OCC = 12;
-    public static final short PSAMPLE_ATTR_LATENCY = 13;
-    public static final short PSAMPLE_ATTR_TIMESTAMP = 14;
-    public static final short PSAMPLE_ATTR_PROTO = 15;
-    public static final short PSAMPLE_ATTR_USER_COOKIE = 16;
+    // <linux/psample.h> enum starts at 0 (no UNSPEC entry)
+    public static final short PSAMPLE_ATTR_IIFINDEX = 0;
+    public static final short PSAMPLE_ATTR_OIFINDEX = 1;
+    public static final short PSAMPLE_ATTR_ORIGSIZE = 2;
+    public static final short PSAMPLE_ATTR_SAMPLE_GROUP = 3;
+    public static final short PSAMPLE_ATTR_GROUP_SEQ = 4;
+    public static final short PSAMPLE_ATTR_SAMPLE_RATE = 5;
+    public static final short PSAMPLE_ATTR_DATA = 6;
+    public static final short PSAMPLE_ATTR_GROUP_REFCOUNT = 7;
+    public static final short PSAMPLE_ATTR_TUNNEL = 8;
+    public static final short PSAMPLE_ATTR_PAD = 9;
+    public static final short PSAMPLE_ATTR_OUT_TC = 10;
+    public static final short PSAMPLE_ATTR_OUT_TC_OCC = 11;
+    public static final short PSAMPLE_ATTR_LATENCY = 12;
+    public static final short PSAMPLE_ATTR_TIMESTAMP = 13;
+    public static final short PSAMPLE_ATTR_PROTO = 14;
+    public static final short PSAMPLE_ATTR_USER_COOKIE = 15;
 
     private final GenericNetlinkManager genl;
 
@@ -198,6 +200,17 @@ public final class PsampleManager implements AutoCloseable {
 
     /** Decodes a single parsed {@code psample} message into a typed {@link SamplePacket}. */
     public Result<SamplePacket, String> parseSamplePacket(NetlinkMessageParser.ParsedMessage message) {
+        if (message == null) {
+            return Result.failure("ParsedMessage must not be null");
+        }
+        MemorySegment payload = message.payload();
+        if (payload == null || payload.equals(MemorySegment.NULL) || payload.byteSize() < NetlinkLayouts.GENL_HDRLEN) {
+            return Result.failure("psample message payload too small for genlmsghdr");
+        }
+        byte cmd = payload.get(ValueLayout.JAVA_BYTE, NetlinkLayouts.GENL_CMD_OFFSET);
+        if (cmd != PSAMPLE_CMD_SAMPLE) {
+            return Result.failure("Expected PSAMPLE_CMD_SAMPLE (" + PSAMPLE_CMD_SAMPLE + "), got cmd=" + Byte.toUnsignedInt(cmd));
+        }
         return genl.extractAttributes(message).map(PsampleManager::decodeSamplePacket);
     }
 
@@ -226,10 +239,21 @@ public final class PsampleManager implements AutoCloseable {
                     }
                     return true;
                 }
-                if (type == NetlinkMessageParser.NLMSG_DONE
-                    || payload == null
+                if (type == NetlinkMessageParser.NLMSG_DONE) {
+                    String doneErr = doneStatusError(payload);
+                    if (doneErr != null) {
+                        errorBox.message = doneErr;
+                        return false;
+                    }
+                    return true;
+                }
+                if (payload == null
                     || payload.equals(MemorySegment.NULL)
                     || payload.byteSize() <= genlHdrSize) {
+                    return true;
+                }
+                byte cmd = payload.get(ValueLayout.JAVA_BYTE, NetlinkLayouts.GENL_CMD_OFFSET);
+                if (cmd != PSAMPLE_CMD_SAMPLE) {
                     return true;
                 }
                 MemorySegment attrSlice = payload.asSlice(genlHdrSize, payload.byteSize() - genlHdrSize);
@@ -255,6 +279,15 @@ public final class PsampleManager implements AutoCloseable {
 
     /** Decodes {@code PSAMPLE_CMD_GET_GROUP} / {@code NEW_GROUP} / {@code DEL_GROUP} messages into {@link SampleGroupInfo}. */
     public Result<List<SampleGroupInfo>, String> parseSampleGroups(MemorySegment buffer, long bytesRead) {
+        return parseSampleGroups(buffer, bytesRead, null);
+    }
+
+    /** Decodes group messages matching {@code expectedSeq} (or all group messages when {@code expectedSeq} is {@code null}). */
+    public Result<List<SampleGroupInfo>, String> parseSampleGroups(
+        MemorySegment buffer,
+        long bytesRead,
+        Integer expectedSeq
+    ) {
         List<SampleGroupInfo> groups = new ArrayList<>();
         final var errorBox = new Object() {
             String message;
@@ -272,16 +305,39 @@ public final class PsampleManager implements AutoCloseable {
                         errorBox.message = pErr;
                         return false;
                     }
-                    if (!errRes.getOrThrow().isAck()) {
-                        errorBox.message = "psample netlink error: errno=" + errRes.getOrThrow().errorCode();
+                    NetlinkMessageParser.NetlinkError nlErr = errRes.getOrThrow();
+                    if (expectedSeq != null && seq != expectedSeq && nlErr.originalSequence() != expectedSeq) {
+                        return true;
+                    }
+                    if (!nlErr.isAck()) {
+                        errorBox.message = "psample netlink error: errno=" + nlErr.errorCode();
                         return false;
                     }
                     return true;
                 }
-                if (type == NetlinkMessageParser.NLMSG_DONE
-                    || payload == null
+                if (type == NetlinkMessageParser.NLMSG_DONE) {
+                    if (expectedSeq != null && seq != expectedSeq) {
+                        return true;
+                    }
+                    String doneErr = doneStatusError(payload);
+                    if (doneErr != null) {
+                        errorBox.message = doneErr;
+                        return false;
+                    }
+                    return true;
+                }
+                if (expectedSeq != null && seq != expectedSeq) {
+                    return true;
+                }
+                if (payload == null
                     || payload.equals(MemorySegment.NULL)
                     || payload.byteSize() <= genlHdrSize) {
+                    return true;
+                }
+                byte cmd = payload.get(ValueLayout.JAVA_BYTE, NetlinkLayouts.GENL_CMD_OFFSET);
+                if (cmd != PSAMPLE_CMD_GET_GROUP
+                    && cmd != PSAMPLE_CMD_NEW_GROUP
+                    && cmd != PSAMPLE_CMD_DEL_GROUP) {
                     return true;
                 }
                 MemorySegment attrSlice = payload.asSlice(genlHdrSize, payload.byteSize() - genlHdrSize);
@@ -327,40 +383,104 @@ public final class PsampleManager implements AutoCloseable {
             if (reqRes instanceof Result.Failure<MemorySegment, String>(var err)) {
                 return Result.failure(err);
             }
-            Result<Long, String> sendRes = sock.send(reqRes.getOrThrow());
+            MemorySegment reqMsg = reqRes.getOrThrow();
+            int expectedSeq = (int) NetlinkLayouts.NLMSG_SEQ.get(reqMsg);
+            Result<Long, String> sendRes = sock.send(reqMsg);
             if (sendRes instanceof Result.Failure<Long, String>(var err)) {
                 return Result.failure(err);
             }
             List<SampleGroupInfo> all = new ArrayList<>();
+            long deadlineNanos = timeoutMs > 0
+                ? System.nanoTime() + (long) timeoutMs * 1_000_000L
+                : 0L;
             while (true) {
-                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = sock.receive(timeoutMs);
+                int waitMs = timeoutMs;
+                if (timeoutMs > 0) {
+                    long remNanos = deadlineNanos - System.nanoTime();
+                    if (remNanos <= 0L) {
+                        return Result.failure(
+                            "Timed out waiting for psample group dump completion after " + timeoutMs + " ms"
+                        );
+                    }
+                    waitMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+                }
+                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = sock.receive(waitMs);
                 if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
                     return Result.failure(err);
                 }
                 NetlinkSocket.ReceivedDatagram datagram = recvRes.getOrThrow();
                 if (datagram.isEmpty()) {
-                    break;
+                    return Result.failure(
+                        "Timed out waiting for psample group dump completion after " + timeoutMs + " ms"
+                    );
                 }
-                Result<List<SampleGroupInfo>, String> batch = parseSampleGroups(datagram.data(), datagram.bytesRead());
+                Result<GroupDumpMatch, String> matchRes =
+                    inspectGroupDumpDatagram(datagram.data(), datagram.bytesRead(), expectedSeq);
+                if (matchRes instanceof Result.Failure<GroupDumpMatch, String>(var err)) {
+                    return Result.failure(err);
+                }
+                GroupDumpMatch match = matchRes.getOrThrow();
+                if (!match.hasMatching()) {
+                    // Ignore seq=0 multicast packet/config notifications or unrelated replies
+                    continue;
+                }
+                Result<List<SampleGroupInfo>, String> batch =
+                    parseSampleGroups(datagram.data(), datagram.bytesRead(), expectedSeq);
                 if (batch instanceof Result.Failure<List<SampleGroupInfo>, String>(var err)) {
                     return Result.failure(err);
                 }
                 all.addAll(batch.getOrThrow());
-                boolean[] done = { false };
-                NetlinkMessageParser.forEachMessage(datagram.data(), datagram.bytesRead(),
-                    (len, type, flags, seq, pid, payload) -> {
-                        if (type == NetlinkMessageParser.NLMSG_DONE
-                            || (flags & NetlinkLayouts.NLM_F_MULTI) == 0) {
-                            done[0] = true;
-                        }
-                        return true;
-                    });
-                if (done[0]) {
-                    break;
+                if (match.finished()) {
+                    return Result.success(Collections.unmodifiableList(all));
                 }
             }
-            return Result.success(Collections.unmodifiableList(all));
         }
+    }
+
+    record GroupDumpMatch(boolean hasMatching, boolean finished) {}
+
+    static Result<GroupDumpMatch, String> inspectGroupDumpDatagram(
+        MemorySegment data,
+        long bytesRead,
+        int expectedSeq
+    ) {
+        boolean[] state = new boolean[2]; // [hasMatching, finished]
+        Result<Void, String> scanRes = NetlinkMessageParser.forEachMessage(
+            data,
+            bytesRead,
+            (len, type, flags, seq, pid, payload) -> {
+                if (type == NetlinkMessageParser.NLMSG_ERROR) {
+                    Result<NetlinkMessageParser.NetlinkError, String> errRes =
+                        NetlinkMessageParser.parseErrorPayload(payload);
+                    if (errRes instanceof Result.Failure<NetlinkMessageParser.NetlinkError, String>) {
+                        if (seq == expectedSeq) {
+                            state[0] = true;
+                            state[1] = true;
+                        }
+                        return true;
+                    }
+                    NetlinkMessageParser.NetlinkError nlErr = errRes.getOrThrow();
+                    if (seq == expectedSeq || nlErr.originalSequence() == expectedSeq) {
+                        state[0] = true;
+                        if (!nlErr.isAck()) {
+                            state[1] = true;
+                        }
+                    }
+                    return true;
+                }
+                if (seq == expectedSeq) {
+                    state[0] = true;
+                    if (type == NetlinkMessageParser.NLMSG_DONE) {
+                        state[1] = true;
+                    }
+                }
+                return true;
+            }
+        );
+        if (scanRes instanceof Result.Failure<Void, String>(var err)) {
+            return Result.failure(err);
+        }
+        return Result.success(new GroupDumpMatch(state[0], state[1]));
     }
 
     /**
@@ -390,6 +510,18 @@ public final class PsampleManager implements AutoCloseable {
         if (genl != null) {
             genl.close();
         }
+    }
+
+    private static String doneStatusError(MemorySegment payload) {
+        if (payload != null
+            && !payload.equals(MemorySegment.NULL)
+            && payload.byteSize() >= Integer.BYTES) {
+            int doneStatus = payload.get(ValueLayout.JAVA_INT_UNALIGNED, 0L);
+            if (doneStatus != 0) {
+                return "psample dump failed (NLMSG_DONE): errno=" + doneStatus;
+            }
+        }
+        return null;
     }
 
     private static SamplePacket decodeSamplePacket(List<NetlinkMessageParser.TlvAttribute> attrs) {

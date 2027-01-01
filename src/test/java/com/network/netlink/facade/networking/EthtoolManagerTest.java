@@ -236,6 +236,19 @@ class EthtoolManagerTest {
             assertTrue(manager.buildChannelsSet("eth0", -1, null, null, null, arena).isFailure());
             assertTrue(manager.buildCoalesceSet("eth0", -1, null, null, null, null, null, arena).isFailure());
             assertTrue(manager.buildFeaturesSet("eth0", Map.of(), arena).isFailure());
+
+            // Malformed undersized typed attributes return Result.Failure instead of throwing unchecked exceptions
+            MemorySegment shortRingAttr = NetlinkMessageBuilder.create((short) 24)
+                .genericHeader(EthtoolManager.ETHTOOL_MSG_RINGS_GET, (byte) 1, (short) 0)
+                .attrBytes(EthtoolManager.ETHTOOL_A_RINGS_RX, new byte[] { 0x01, 0x02 })
+                .build(arena).getOrThrow();
+            assertTrue(manager.parseRingsReplies(shortRingAttr, shortRingAttr.byteSize()).isFailure());
+
+            MemorySegment emptyPauseAttr = NetlinkMessageBuilder.create((short) 24)
+                .genericHeader(EthtoolManager.ETHTOOL_MSG_PAUSE_GET, (byte) 1, (short) 0)
+                .attrBytes(EthtoolManager.ETHTOOL_A_PAUSE_RX, new byte[0])
+                .build(arena).getOrThrow();
+            assertTrue(manager.parsePauseReplies(emptyPauseAttr, emptyPauseAttr.byteSize()).isFailure());
         }
     }
 

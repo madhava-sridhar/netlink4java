@@ -197,6 +197,7 @@ public final class RouteManager implements AutoCloseable {
     // Netlink flags
     public static final short NLM_F_REQUEST = 0x0001;
     public static final short NLM_F_ACK = 0x0004;
+    public static final short NLM_F_DUMP_INTR = 0x0010;
     public static final short NLM_F_REPLACE = 0x0100;
     public static final short NLM_F_DUMP = 0x0300;
     public static final short NLM_F_CREATE = 0x0400;
@@ -274,10 +275,14 @@ public final class RouteManager implements AutoCloseable {
         }
     }
 
-    /** Policy routing rule specification for {@code RTM_NEWRULE} / {@code RTM_DELRULE}. */
+    /**
+     * Policy routing rule specification for {@code RTM_NEWRULE} / {@code RTM_DELRULE}.
+     * Pass {@code priority = null} to omit {@code FRA_PRIORITY} (automatic kernel priority on add
+     * or wildcard on delete); pass {@code 0} or any non-negative integer for an explicit priority.
+     */
     public record PolicyRuleSpec(
         byte family,
-        int priority,
+        Integer priority,
         byte action,
         int table,
         String srcIp,
@@ -850,7 +855,7 @@ public final class RouteManager implements AutoCloseable {
         }
         byte family = rawIp.length == 4 ? RtNetlinkHeader.AF_INET : RtNetlinkHeader.AF_INET6;
         Result<MemorySegment, String> hdrRes = RtNetlinkHeader.addressToSegment(
-            targetArena, family, (byte) prefixLen, (byte) 0, (byte) 0, ifIndex
+            targetArena, family, prefixLen, (byte) 0, (byte) 0, ifIndex
         );
         if (hdrRes instanceof Result.Failure<MemorySegment, String>(var err)) {
             return Result.failure(err);
@@ -1088,7 +1093,11 @@ public final class RouteManager implements AutoCloseable {
         byte rtmTable = (table == 0)
             ? RtNetlinkHeader.RT_TABLE_MAIN
             : (table <= 255 ? (byte) table : RtNetlinkHeader.RT_TABLE_UNSPEC);
-        byte scope = gwBytes != null ? RtNetlinkHeader.RT_SCOPE_UNIVERSE : RtNetlinkHeader.RT_SCOPE_LINK;
+        boolean isDelete = (msgType == RTM_DELROUTE);
+        byte protocol = isDelete ? RtNetlinkHeader.RTPROT_UNSPEC : RtNetlinkHeader.RTPROT_STATIC;
+        byte scope = isDelete
+            ? RtNetlinkHeader.RT_SCOPE_NOWHERE
+            : (gwBytes != null ? RtNetlinkHeader.RT_SCOPE_UNIVERSE : RtNetlinkHeader.RT_SCOPE_LINK);
 
         Result<MemorySegment, String> hdrRes = RtNetlinkHeader.routeToSegment(
             targetArena,
@@ -1097,7 +1106,7 @@ public final class RouteManager implements AutoCloseable {
             (byte) 0,
             (byte) 0,
             rtmTable,
-            RtNetlinkHeader.RTPROT_STATIC,
+            protocol,
             scope,
             RtNetlinkHeader.RTN_UNICAST,
             0
@@ -1416,6 +1425,9 @@ public final class RouteManager implements AutoCloseable {
         if (rule.table() < 0) {
             return Result.failure("Policy rule table ID must be non-negative: " + rule.table());
         }
+        if (rule.priority() != null && rule.priority() < 0) {
+            return Result.failure("Policy rule priority must be non-negative: " + rule.priority());
+        }
         int expectedAddrLen = rule.family() == RtNetlinkHeader.AF_INET ? 4 : 16;
         int maxPrefix = expectedAddrLen == 4 ? 32 : 128;
 
@@ -1468,7 +1480,7 @@ public final class RouteManager implements AutoCloseable {
             .portId(0)
             .rawHeader(hdrRes.getOrThrow());
 
-        if (rule.priority() > 0) {
+        if (rule.priority() != null) {
             builder.attrInt(FRA_PRIORITY, rule.priority());
         }
         if (srcBytes != null && rule.srcPrefixLen() > 0) {
@@ -1895,26 +1907,62 @@ public final class RouteManager implements AutoCloseable {
             if (socket == null) {
                 return Result.success(List.of());
             }
-            Result<Long, String> sendRes = socket.send(reqRes.getOrThrow());
+            MemorySegment reqMsg = reqRes.getOrThrow();
+            int expectedSeq = (int) NetlinkLayouts.NLMSG_SEQ.get(reqMsg);
+            Result<Long, String> sendRes = socket.send(reqMsg);
             if (sendRes instanceof Result.Failure<Long, String>(var err)) {
                 return Result.failure(err);
             }
             List<T> all = new ArrayList<>();
+            long deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
             while (true) {
-                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(DEFAULT_DUMP_TIMEOUT_MS);
+                long remNanos = deadlineNanos - System.nanoTime();
+                if (remNanos <= 0L) {
+                    return Result.failure(
+                        "Timed out waiting for rtnetlink dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
+                    );
+                }
+                int remainingMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(remainingMs);
                 if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
                     return Result.failure(err);
                 }
                 NetlinkSocket.ReceivedDatagram dg = recvRes.getOrThrow();
                 if (dg.isEmpty()) {
-                    break;
+                    return Result.failure(
+                        "Timed out waiting for rtnetlink dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
+                    );
                 }
-                Result<List<T>, String> parsed = chunkParser.parse(dg.data(), dg.bytesRead());
+                Result<DumpDatagramMatch, String> matchRes =
+                    inspectDumpDatagram(dg.data(), dg.bytesRead(), expectedSeq);
+                if (matchRes instanceof Result.Failure<DumpDatagramMatch, String>(var err)) {
+                    return Result.failure(err);
+                }
+                DumpDatagramMatch match = matchRes.getOrThrow();
+                if (!match.hasMatching()) {
+                    // Ignore unrelated multicast notifications (seq=0) or stale sequence replies
+                    continue;
+                }
+                deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
+
+                Result<List<T>, String> parsed;
+                if (!match.hasNonMatching()) {
+                    parsed = chunkParser.parse(dg.data(), dg.bytesRead());
+                } else {
+                    try (Arena filterArena = Arena.ofConfined()) {
+                        MemorySegment filtered =
+                            filterDatagramBySequence(dg.data(), dg.bytesRead(), expectedSeq, filterArena);
+                        parsed = chunkParser.parse(filtered, filtered.byteSize());
+                    }
+                }
                 if (parsed instanceof Result.Failure<List<T>, String>(var err)) {
+                    if (!match.finished()) {
+                        drainRemainingDumpFrames(expectedSeq);
+                    }
                     return Result.failure(err);
                 }
                 all.addAll(parsed.getOrThrow());
-                if (containsDoneOrSingleNonMultipart(dg.data(), dg.bytesRead())) {
+                if (match.finished()) {
                     break;
                 }
             }
@@ -1922,18 +1970,125 @@ public final class RouteManager implements AutoCloseable {
         }
     }
 
-    private static boolean containsDoneOrSingleNonMultipart(MemorySegment data, long bytesRead) {
-        final boolean[] finished = { false };
-        NetlinkMessageParser.forEachMessage(data, bytesRead, (len, type, flags, seq, pid, payload) -> {
-            if (type == NetlinkMessageParser.NLMSG_DONE
-                || type == NetlinkMessageParser.NLMSG_ERROR
-                || (flags & NetlinkMessageParser.NLM_F_MULTI) == 0) {
-                finished[0] = true;
-                return false;
+    private void drainRemainingDumpFrames(int expectedSeq) {
+        long deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
+        while (true) {
+            long remNanos = deadlineNanos - System.nanoTime();
+            if (remNanos <= 0L) {
+                return;
             }
+            int remainingMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+            Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(remainingMs);
+            if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>) {
+                return;
+            }
+            NetlinkSocket.ReceivedDatagram dg = recvRes.getOrThrow();
+            if (dg.isEmpty()) {
+                return;
+            }
+            Result<DumpDatagramMatch, String> matchRes =
+                inspectDumpDatagram(dg.data(), dg.bytesRead(), expectedSeq);
+            if (matchRes instanceof Result.Failure<DumpDatagramMatch, String>) {
+                return;
+            }
+            DumpDatagramMatch match = matchRes.getOrThrow();
+            if (!match.hasMatching()) {
+                continue;
+            }
+            if (match.finished()) {
+                return;
+            }
+            deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
+        }
+    }
+
+    record DumpDatagramMatch(boolean hasMatching, boolean hasNonMatching, boolean finished) {}
+
+    static Result<DumpDatagramMatch, String> inspectDumpDatagram(
+        MemorySegment data,
+        long bytesRead,
+        int expectedSeq
+    ) {
+        final boolean[] state = new boolean[3]; // [hasMatching, hasNonMatching, finished]
+        Result<Void, String> scanRes = NetlinkMessageParser.forEachMessage(
+            data,
+            bytesRead,
+            (len, type, flags, seq, pid, payload) -> {
+                if (matchesExpectedSequence(type, seq, payload, expectedSeq)) {
+                    state[0] = true;
+                    if (type == NetlinkMessageParser.NLMSG_DONE
+                        || type == NetlinkMessageParser.NLMSG_ERROR
+                        || (flags & NetlinkMessageParser.NLM_F_MULTI) == 0) {
+                        state[2] = true;
+                    }
+                } else {
+                    state[1] = true;
+                }
+                return true;
+            }
+        );
+        if (scanRes instanceof Result.Failure<Void, String>(var err)) {
+            return Result.failure(err);
+        }
+        return Result.success(new DumpDatagramMatch(state[0], state[1], state[2]));
+    }
+
+    static MemorySegment filterDatagramBySequence(
+        MemorySegment buffer,
+        long bytesRead,
+        int expectedSeq,
+        Arena targetArena
+    ) {
+        long hdrSize = NetlinkLayouts.NLMSG_HDRLEN;
+        MemorySegment out = targetArena.allocate(NetlinkLayouts.align4(bytesRead), NetlinkLayouts.NLMSG_ALIGNTO);
+        long offset = 0L;
+        long outOffset = 0L;
+        while (offset < bytesRead) {
+            long remaining = bytesRead - offset;
+            if (remaining < hdrSize) {
+                break;
+            }
+            int msgLen = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, offset + NetlinkLayouts.NLMSG_LEN_OFFSET);
+            short msgType = buffer.get(ValueLayout.JAVA_SHORT_UNALIGNED, offset + NetlinkLayouts.NLMSG_TYPE_OFFSET);
+            int msgSeq = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, offset + NetlinkLayouts.NLMSG_SEQ_OFFSET);
+            if (msgLen < hdrSize || msgLen > remaining) {
+                break;
+            }
+            long payloadLen = msgLen - hdrSize;
+            MemorySegment payload = payloadLen > 0
+                ? buffer.asSlice(offset + hdrSize, payloadLen)
+                : MemorySegment.NULL;
+            long alignedStep = NetlinkLayouts.align4((long) msgLen);
+            long copyLen = Math.min(alignedStep, remaining);
+            if (matchesExpectedSequence(msgType, msgSeq, payload, expectedSeq)) {
+                MemorySegment.copy(buffer, offset, out, outOffset, copyLen);
+                outOffset += alignedStep;
+            }
+            if (alignedStep >= remaining) {
+                break;
+            }
+            offset += alignedStep;
+        }
+        return out.asSlice(0L, outOffset);
+    }
+
+    private static boolean matchesExpectedSequence(
+        short type,
+        int seq,
+        MemorySegment payload,
+        int expectedSeq
+    ) {
+        if (seq == expectedSeq) {
             return true;
-        });
-        return finished[0];
+        }
+        if (type == NetlinkMessageParser.NLMSG_ERROR && payload != null && !payload.equals(MemorySegment.NULL)) {
+            Result<NetlinkMessageParser.NetlinkError, String> errRes =
+                NetlinkMessageParser.parseErrorPayload(payload);
+            if (errRes instanceof Result.Success<NetlinkMessageParser.NetlinkError, String>(var nlErr)) {
+                return nlErr.originalSequence() == expectedSeq;
+            }
+        }
+        return false;
     }
 
     private static Result<Void, String> forEachRtMessage(
@@ -1962,9 +2117,27 @@ public final class RouteManager implements AutoCloseable {
                     }
                     return true;
                 }
-                if (type == NetlinkMessageParser.NLMSG_DONE
-                    || payload == null
-                    || payload.equals(MemorySegment.NULL)) {
+                if (type == NetlinkMessageParser.NLMSG_DONE) {
+                    if (payload != null
+                        && !payload.equals(MemorySegment.NULL)
+                        && payload.byteSize() >= Integer.BYTES) {
+                        int doneStatus = payload.get(ValueLayout.JAVA_INT_UNALIGNED, 0L);
+                        if (doneStatus != 0) {
+                            errorBox.message = "rtnetlink dump failed (NLMSG_DONE): errno=" + doneStatus;
+                            return false;
+                        }
+                    }
+                    if ((flags & NLM_F_DUMP_INTR) != 0) {
+                        errorBox.message = "rtnetlink dump interrupted (NLM_F_DUMP_INTR); retry dump";
+                        return false;
+                    }
+                    return true;
+                }
+                if ((flags & NLM_F_DUMP_INTR) != 0) {
+                    errorBox.message = "rtnetlink dump interrupted (NLM_F_DUMP_INTR); retry dump";
+                    return false;
+                }
+                if (payload == null || payload.equals(MemorySegment.NULL)) {
                     return true;
                 }
                 String err = handler.onMessage(type, payload);

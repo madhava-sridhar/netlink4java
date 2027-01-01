@@ -52,6 +52,7 @@ class NftablesManagerTest {
             NftablesManager.NFT_MSG_NEWCHAIN
         );
         assertEquals((short) ((10 << 8) | 3), newChainType);
+        assertEquals((short) 6, NftablesManager.NFTA_RULE_POSITION);
     }
 
     @Test
@@ -114,6 +115,16 @@ class NftablesManagerTest {
             assertTrue(manager.buildGetTableRequest(NftablesManager.NFPROTO_INET, "filter", arena).isSuccess());
             assertTrue(manager.listTables(NftablesManager.NFPROTO_INET).getOrThrow().isEmpty());
             assertNull(manager.socket());
+
+            // Opaque kernel object names preserve leading/trailing whitespace verbatim (blank still rejected)
+            MemorySegment spacedCreate = manager.buildCreateTableRequest(
+                NftablesManager.NFPROTO_INET, " filter ", arena
+            ).getOrThrow();
+            assertEquals(" filter ", NftablesManager.parseTables(spacedCreate, spacedCreate.byteSize()).getOrThrow().getFirst().name());
+            MemorySegment spacedDelete = manager.buildDeleteTableRequest(
+                NftablesManager.NFPROTO_INET, " filter ", arena
+            ).getOrThrow();
+            assertEquals(" filter ", NftablesManager.parseTables(spacedDelete, spacedDelete.byteSize()).getOrThrow().getFirst().name());
 
             MemorySegment tableReply = NetlinkMessageBuilder.create(
                     NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWTABLE))
@@ -199,6 +210,24 @@ class NftablesManagerTest {
             assertEquals(7, sets.getFirst().keyType());
             assertEquals(4, sets.getFirst().keyLen());
             assertEquals(0x04, sets.getFirst().flags());
+
+            // Verify parseSets decodes NFTA_SET_HANDLE from literal kernel UAPI attr ID 16 (not 13 = USERDATA)
+            MemorySegment wireSetReply = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWSET)
+                )
+                .nfgenHeader(NftablesManager.NFPROTO_INET, (byte) 0, (short) 0)
+                .attrString((short) 1, "filter")                   // NFTA_SET_TABLE = 1
+                .attrString((short) 2, "allowlist")                // NFTA_SET_NAME = 2
+                .attrBeInt((short) 4, 7)                           // NFTA_SET_KEY_TYPE = 4
+                .attrBeInt((short) 5, 4)                           // NFTA_SET_KEY_LEN = 5
+                .attrBytes((short) 13, new byte[] { 1, 2, 3, 4 })  // NFTA_SET_USERDATA = 13
+                .attrBeLong((short) 16, 0x1234_5678_9ABCL)         // NFTA_SET_HANDLE = 16
+                .build(arena)
+                .getOrThrow();
+            var wireSets = NftablesManager.parseSets(wireSetReply, wireSetReply.byteSize()).getOrThrow();
+            assertEquals(1, wireSets.size());
+            assertEquals("allowlist", wireSets.getFirst().name());
+            assertEquals(0x1234_5678_9ABCL, wireSets.getFirst().handle());
         }
     }
 
@@ -243,6 +272,41 @@ class NftablesManagerTest {
             assertEquals(NftablesManager.NFT_OBJECT_COUNTER, parsedObjs.getFirst().type());
             assertEquals(12L, parsedObjs.getFirst().counterPackets());
             assertEquals(4096L, parsedObjs.getFirst().counterBytes());
+
+            // Counter object decodes even when NFTA_OBJ_DATA precedes NFTA_OBJ_TYPE
+            MemorySegment dataBeforeTypeCounter = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWOBJ))
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_OBJ_TABLE, "filter")
+                .attrString(NftablesManager.NFTA_OBJ_NAME, "cnt_reordered")
+                .attrNested(NftablesManager.NFTA_OBJ_DATA, data -> data
+                    .attrBeLong(NftablesManager.NFTA_COUNTER_BYTES, 9000L)
+                    .attrBeLong(NftablesManager.NFTA_COUNTER_PACKETS, 33L))
+                .attrBeInt(NftablesManager.NFTA_OBJ_TYPE, NftablesManager.NFT_OBJECT_COUNTER)
+                .build(arena)
+                .getOrThrow();
+            var reorderedCounter = NftablesManager.parseObjects(
+                dataBeforeTypeCounter, dataBeforeTypeCounter.byteSize()
+            ).getOrThrow().getFirst();
+            assertEquals(33L, reorderedCounter.counterPackets());
+            assertEquals(9000L, reorderedCounter.counterBytes());
+
+            // Non-counter object (NFT_OBJECT_LIMIT) must NOT decode its data attributes as counter packets/bytes
+            MemorySegment limitObj = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWOBJ))
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_OBJ_TABLE, "filter")
+                .attrString(NftablesManager.NFTA_OBJ_NAME, "rate_lim")
+                .attrBeInt(NftablesManager.NFTA_OBJ_TYPE, NftablesManager.NFT_OBJECT_LIMIT)
+                .attrNested(NftablesManager.NFTA_OBJ_DATA, data -> data
+                    .attrBeLong((short) 1, 100L) // NFTA_LIMIT_RATE
+                    .attrBeLong((short) 2, 1L))  // NFTA_LIMIT_UNIT
+                .build(arena)
+                .getOrThrow();
+            var parsedLimit = NftablesManager.parseObjects(limitObj, limitObj.byteSize()).getOrThrow().getFirst();
+            assertEquals(NftablesManager.NFT_OBJECT_LIMIT, parsedLimit.type());
+            assertEquals(0L, parsedLimit.counterPackets());
+            assertEquals(0L, parsedLimit.counterBytes());
 
             // 3. Flowtables CRUD & parser
             assertTrue(manager.createFlowtable(
@@ -332,6 +396,68 @@ class NftablesManagerTest {
             var verdictContainer = verdictData.get(1).parseNested().getOrThrow().getFirst().parseNested().getOrThrow();
             assertEquals(NftablesManager.NFT_JUMP, verdictContainer.get(0).asBeInt());
             assertEquals("web_in", verdictContainer.get(1).asCString());
+        }
+    }
+
+    @Test
+    @DisplayName("should propagate nested TLV parse failures across chain, rule, set-element, object, and flowtable parsers")
+    void shouldPropagateNestedAttributeParseFailures() {
+        try (Arena arena = Arena.ofConfined()) {
+            byte[] truncatedNested = new byte[] { 0x04, 0x00 }; // 2-byte truncated nlattr header
+
+            // 1. Chain with truncated NFTA_CHAIN_HOOK
+            MemorySegment badChain = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWCHAIN))
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_CHAIN_TABLE, "filter")
+                .attrString(NftablesManager.NFTA_CHAIN_NAME, "input")
+                .attrBytes((short) (NftablesManager.NFTA_CHAIN_HOOK | NetlinkLayouts.NLA_F_NESTED), truncatedNested)
+                .build(arena).getOrThrow();
+            assertTrue(NftablesManager.parseChains(badChain, badChain.byteSize()).isFailure());
+
+            // 2. Rule with truncated NFTA_RULE_EXPRESSIONS
+            MemorySegment badRule = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWRULE))
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_RULE_TABLE, "filter")
+                .attrString(NftablesManager.NFTA_RULE_CHAIN, "input")
+                .attrBytes((short) (NftablesManager.NFTA_RULE_EXPRESSIONS | NetlinkLayouts.NLA_F_NESTED), truncatedNested)
+                .build(arena).getOrThrow();
+            assertTrue(NftablesManager.parseRules(badRule, badRule.byteSize()).isFailure());
+
+            // 3. Set element with truncated nested key container
+            MemorySegment badElem = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWSETELEM))
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_SET_ELEM_LIST_TABLE, "filter")
+                .attrString(NftablesManager.NFTA_SET_ELEM_LIST_SET, "s")
+                .attrNested(NftablesManager.NFTA_SET_ELEM_LIST_ELEMENTS, list ->
+                    list.attrNested(NftablesManager.NFTA_LIST_ELEM, item ->
+                        item.attrBytes(NftablesManager.NFTA_SET_ELEM_KEY, truncatedNested)))
+                .build(arena).getOrThrow();
+            assertTrue(NftablesManager.parseSetElements(badElem, badElem.byteSize()).isFailure());
+
+            // 4. Counter object with truncated NFTA_OBJ_DATA
+            MemorySegment badObj = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWOBJ))
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_OBJ_TABLE, "filter")
+                .attrString(NftablesManager.NFTA_OBJ_NAME, "cnt")
+                .attrBeInt(NftablesManager.NFTA_OBJ_TYPE, NftablesManager.NFT_OBJECT_COUNTER)
+                .attrBytes((short) (NftablesManager.NFTA_OBJ_DATA | NetlinkLayouts.NLA_F_NESTED), truncatedNested)
+                .build(arena).getOrThrow();
+            assertTrue(NftablesManager.parseObjects(badObj, badObj.byteSize()).isFailure());
+
+            // 5. Flowtable with truncated NFTA_FLOWTABLE_HOOK_DEVS
+            MemorySegment badFt = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWFLOWTABLE))
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_FLOWTABLE_TABLE, "filter")
+                .attrString(NftablesManager.NFTA_FLOWTABLE_NAME, "ft")
+                .attrNested(NftablesManager.NFTA_FLOWTABLE_HOOK, hook ->
+                    hook.attrBytes(NftablesManager.NFTA_FLOWTABLE_HOOK_DEVS, truncatedNested))
+                .build(arena).getOrThrow();
+            assertTrue(NftablesManager.parseFlowtables(badFt, badFt.byteSize()).isFailure());
         }
     }
 

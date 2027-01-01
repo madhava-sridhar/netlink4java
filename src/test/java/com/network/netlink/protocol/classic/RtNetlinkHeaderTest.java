@@ -193,8 +193,57 @@ class RtNetlinkHeaderTest {
 
         try (Arena arena = Arena.ofConfined()) {
             assertTrue(RtNetlinkHeader.addressToSegment(arena, (byte) 2, (byte) -1, (byte) 0, (byte) 0, 1).isFailure());
+            assertTrue(RtNetlinkHeader.addressToSegment(arena, RtNetlinkHeader.AF_INET, 33, (byte) 0, (byte) 0, 1).isFailure());
+            assertTrue(RtNetlinkHeader.addressToSegment(arena, RtNetlinkHeader.AF_INET6, 129, (byte) 0, (byte) 0, 1).isFailure());
+            assertTrue(RtNetlinkHeader.addressToSegment(arena, RtNetlinkHeader.AF_INET6, -1, (byte) 0, (byte) 0, 1).isFailure());
+            MemorySegment v6Prefix128 = RtNetlinkHeader.addressToSegment(
+                arena, RtNetlinkHeader.AF_INET6, 128, (byte) 0, (byte) 0, 1
+            ).getOrThrow();
+            assertEquals(128, Byte.toUnsignedInt(RtNetlinkHeader.addressFromSegment(v6Prefix128).getOrThrow().prefixLen()));
             assertTrue(RtNetlinkHeader.linkFromSegment(arena.allocate(15)).isFailure());
             assertTrue(RtNetlinkHeader.addressFromSegment(arena.allocate(7)).isFailure());
         }
+    }
+
+    @Test
+    @DisplayName("should decode all rtnetlink headers safely from unaligned heap/odd-offset segments")
+    void shouldDecodeHeadersFromUnalignedSegments() {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment linkSeg = RtNetlinkHeader.linkToSegment(
+                arena, RtNetlinkHeader.AF_UNSPEC, (short) 1, 7, RtNetlinkHeader.IFF_UP, 0
+            ).getOrThrow();
+            MemorySegment addrSeg = RtNetlinkHeader.addressToSegment(
+                arena, RtNetlinkHeader.AF_INET6, 128, (byte) 0x80, RtNetlinkHeader.RT_SCOPE_UNIVERSE, 7
+            ).getOrThrow();
+            MemorySegment routeSeg = RtNetlinkHeader.routeToSegment(
+                arena, RtNetlinkHeader.AF_INET, (byte) 24, (byte) 0, (byte) 0,
+                RtNetlinkHeader.RT_TABLE_MAIN, RtNetlinkHeader.RTPROT_STATIC,
+                RtNetlinkHeader.RT_SCOPE_UNIVERSE, RtNetlinkHeader.RTN_UNICAST, 0x10
+            ).getOrThrow();
+            MemorySegment neighSeg = RtNetlinkHeader.neighborToSegment(
+                arena, RtNetlinkHeader.AF_INET, 7, RtNetlinkHeader.NUD_REACHABLE, (byte) 0x02, RtNetlinkHeader.RTN_UNICAST
+            ).getOrThrow();
+            MemorySegment ruleSeg = RtNetlinkHeader.fibRuleToSegment(
+                arena, RtNetlinkHeader.AF_INET, (byte) 24, (byte) 0, (byte) 0,
+                RtNetlinkHeader.RT_TABLE_MAIN, RtNetlinkHeader.FR_ACT_TO_TBL, 0x04
+            ).getOrThrow();
+            MemorySegment tcSeg = RtNetlinkHeader.tcToSegment(
+                arena, RtNetlinkHeader.AF_UNSPEC, 7, RtNetlinkHeader.tcMakeHandle(1, 0),
+                RtNetlinkHeader.TC_H_ROOT, RtNetlinkHeader.tcMakeInfo(100, (short) 0x0800)
+            ).getOrThrow();
+
+            assertEquals(7, RtNetlinkHeader.linkFromSegment(unalignedCopy(linkSeg)).getOrThrow().index());
+            assertEquals(128, Byte.toUnsignedInt(RtNetlinkHeader.addressFromSegment(unalignedCopy(addrSeg)).getOrThrow().prefixLen()));
+            assertEquals(0x10, RtNetlinkHeader.routeFromSegment(unalignedCopy(routeSeg)).getOrThrow().flags());
+            assertEquals(7, RtNetlinkHeader.neighborFromSegment(unalignedCopy(neighSeg)).getOrThrow().ifIndex());
+            assertEquals(0x04, RtNetlinkHeader.fibRuleFromSegment(unalignedCopy(ruleSeg)).getOrThrow().flags());
+            assertEquals(7, RtNetlinkHeader.tcFromSegment(unalignedCopy(tcSeg)).getOrThrow().ifIndex());
+        }
+    }
+
+    private static MemorySegment unalignedCopy(MemorySegment src) {
+        byte[] arr = new byte[(int) src.byteSize() + 1];
+        MemorySegment.copy(src, java.lang.foreign.ValueLayout.JAVA_BYTE, 0L, arr, 1, (int) src.byteSize());
+        return MemorySegment.ofArray(arr).asSlice(1L, src.byteSize());
     }
 }
