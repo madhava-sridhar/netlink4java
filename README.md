@@ -67,16 +67,17 @@ import com.network.netlink.facade.networking.NftablesManager;
 import com.network.netlink.util.Result;
 
 Result<NetlinkSystem, String> sysRes = NetlinkSystem.openNetworkingOnly();
-if (sysRes instanceof Result.Success<NetlinkSystem, String>(var sys)) {
-    try (sys) {
-        int eth0 = sys.routes().listLinks().getOrThrow().stream()
-            .filter(link -> "eth0".equals(link.name()))
-            .findFirst().orElseThrow().index();
+if (sysRes instanceof Result.Failure<NetlinkSystem, String>(var err)) {
+    throw new IllegalStateException("Failed to open NetlinkSystem: " + err);
+}
+try (NetlinkSystem sys = sysRes.getOrThrow()) {
+    int eth0 = sys.routes().listLinks().getOrThrow().stream()
+        .filter(link -> "eth0".equals(link.name()))
+        .findFirst().orElseThrow().index();
 
-        sys.routes().setInterfaceUp(eth0, true);
-        sys.routes().addIpAddress(eth0, "10.0.0.10", 24);
-        sys.nftables().createTable(NftablesManager.NFPROTO_INET, "filter");
-    }
+    sys.routes().setInterfaceUp(eth0, true).getOrThrow();
+    sys.routes().addIpAddress(eth0, "10.0.0.10", 24).getOrThrow();
+    sys.nftables().createTable(NftablesManager.NFPROTO_INET, "filter").getOrThrow();
 }
 ```
 
@@ -92,7 +93,7 @@ if (sysRes instanceof Result.Success<NetlinkSystem, String>(var sys)) {
 | `ip route add 192.168.100.0/24 via 10.0.0.1 dev eth0` | `RouteManager.addRoute("192.168.100.0", 24, "10.0.0.1", ifIndex, metric, table)` | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
 | `ip route show` / `ip neigh show` | `RouteManager.listRoutes(AF_INET)` / `RouteManager.listNeighbors(AF_INET)` | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
 | `ip rule add fwmark 0x10 table 100 priority 1000` | `RouteManager.addRule(PolicyRuleSpec)` | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
-| `tc qdisc add dev eth0 root handle 1: fq_codel` | `RouteManager.addQdisc(ifIndex, TC_H_ROOT, handle, "fq_codel", null)` | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
+| `tc qdisc replace dev eth0 root handle 1: fq_codel` | `RouteManager.addQdisc(ifIndex, TC_H_ROOT, handle, "fq_codel", null)` (`NLM_F_CREATE \| NLM_F_REPLACE`) | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
 | `nft add table inet filter` | `NftablesManager.createTable(NFPROTO_INET, "filter")` | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
 | `nft add chain inet filter input '{ type filter hook input priority 0; policy accept; }'` | `NftablesManager.createBaseChain(...)` | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
 | `nft add rule inet filter input counter accept` | `NftablesManager.addRule(NFPROTO_INET, "filter", "input", exprs)` | [RouteAndNftablesExample.java](src/main/java/com/network/netlink/examples/RouteAndNftablesExample.java) |
@@ -100,7 +101,8 @@ if (sysRes instanceof Result.Success<NetlinkSystem, String>(var sys)) {
 | `genl ctrl get name ethtool` | `GenlController.buildGetFamilyRequest("ethtool", arena)` + `parseFamilySpecResponse(...)` | [GenericNetlinkExample.java](src/main/java/com/network/netlink/examples/GenericNetlinkExample.java) |
 | `ethtool -g eth0` / `ethtool -G eth0 rx 1024 tx 2048` | `EthtoolManager.getRings("eth0", timeoutMs)` / `setRings(...)` | [GenericNetlinkExample.java](src/main/java/com/network/netlink/examples/GenericNetlinkExample.java) |
 | `ethtool eth0` / `ethtool -K eth0 rx-gro off` | `EthtoolManager.getLinkState(...)`, `getLinkModes(...)`, `setFeatures(...)` | [GenericNetlinkExample.java](src/main/java/com/network/netlink/examples/GenericNetlinkExample.java) |
-| `ovs-dpctl dump-dps` / `ovs-dpctl dump-flows` / `del-flows` | `OpenVSwitchManager.listDatapaths(...)`, `listFlows(...)`, `buildDeleteAllFlows(...)` | [GenericNetlinkExample.java](src/main/java/com/network/netlink/examples/GenericNetlinkExample.java) |
+| `ovs-dpctl dump-dps` / `ovs-dpctl dump-flows` | `OpenVSwitchManager.listDatapaths(...)`, `listFlows(...)` | [GenericNetlinkExample.java](src/main/java/com/network/netlink/examples/GenericNetlinkExample.java) |
+| `ovs-dpctl del-flows` | Request builder `OpenVSwitchManager.buildDeleteAllFlows(dpIfIndex, arena)` (send with `ovs.socket().send(req)` and verify `ovs.socket().awaitAck(seq, timeoutMs)`) | [GenericNetlinkExample.java](src/main/java/com/network/netlink/examples/GenericNetlinkExample.java) |
 | `psample` CLI (packet sample stream) | `PsampleManager.subscribePacketSamples()` + `parseSamplePackets(...)` | [GenericNetlinkExample.java](src/main/java/com/network/netlink/examples/GenericNetlinkExample.java) |
 | `udevadm monitor --kernel --property` / `--udev` | `UeventManager.open()` / `openUdev()` + `receiveNextEvent(timeoutMs)` | [SystemMonitoringExample.java](src/main/java/com/network/netlink/examples/SystemMonitoringExample.java) |
 | `auditctl -s` / `auditctl -e 1` / `auditctl -l` | `AuditManager.getStatus(timeoutMs)`, `setStatus(...)`, `listRules(timeoutMs)` | [SystemMonitoringExample.java](src/main/java/com/network/netlink/examples/SystemMonitoringExample.java) |
@@ -201,7 +203,9 @@ Result<Void, String> result = PsampleManager.open(
     });
 ```
 
-### 3. Parse Kernel Uevents (Replaces `udevadm monitor --kernel --property`)
+### 3. Parse Kernel Uevents (Offline Parsing)
+
+Decode a raw NUL-delimited kernel uevent payload without opening a socket. For a live replacement of `udevadm monitor --kernel --property` on Linux, open `UeventManager.open()` and loop on `receiveNextEvent(timeoutMs)`:
 
 ```java
 import com.network.netlink.facade.system.UeventManager;
@@ -268,7 +272,7 @@ Stable releases use a two-phase staged workflow (`.github/workflows/publish.yml`
 
 ## Notes
 
-- **Concurrency & virtual threads:** Facade query/mutation helpers block in native `poll(2)` while awaiting kernel ACKs or dumps; for high-concurrency virtual-thread workloads, pair the `build*Request(...)` builders with `NetlinkReader` attached to `manager.socket()`.
+- **Concurrency & virtual threads:** Synchronous facade query/mutation helpers block in native `poll(2)` while awaiting kernel ACKs or dumps. For high-concurrency virtual-thread workloads, pair `NetlinkReader` with single-response / ACK requests (`build*Request(...)` + `sendAndReceive(...)`) and multicast event streams; multi-part `NLM_F_DUMP` queries should use the synchronous dump helpers (or dedicated sockets) rather than `NetlinkReader.sendAndReceive(...)`.
 - **Generic Netlink IDs:** Linux assigns Generic Netlink family IDs and multicast group IDs dynamically per kernel/module load. Always resolve each family via `GenlController` (`CTRL_CMD_GETFAMILY` + `parseFamilySpecResponse(...)`) in production rather than hardcoding IDs from examples.
 - **Kernel headers:** Subsystem command IDs, attribute IDs, and struct offsets (such as `ethtool`, Open vSwitch, `psample`, and `taskstats`) follow standard Linux UAPI conventions—verify exact constants against your target kernel headers (`include/uapi/linux/*.h`) before production use.
 

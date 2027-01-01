@@ -118,25 +118,27 @@ public final class SystemMonitoringExample {
             // Step 2a: Serialize and decode `struct audit_status` off-heap.
             //
             // Before (shelling out):
-            //   auditctl -s                (query status)
-            //   auditctl -e 1 -r 100 -b 8192
-            //   auditctl -l                (list rules -> AuditManager.listRules(timeoutMs))
+            //   auditctl -s                  (query status -> AuditManager.getStatus(2000))
+            //   auditctl -e 1 -r 100 -b 8192 (apply enabled/rate/backlog without touching auditd PID)
+            //   auditctl -l                  (list rules   -> AuditManager.listRules(2000))
             //
-            // After (netlink4java):
-            //   On Linux, call AuditManager.open() -> getStatus(2000) / setStatus(status, 2000) /
-            //   listRules(2000). Here we round-trip the 24-byte struct audit_status payload:
-            //   - mask:         AUDIT_STATUS_ENABLED | AUDIT_STATUS_PID (which fields to apply)
-            //   - enabled:      1 (enable kernel audit subsystem)
-            //   - failure:      0 (AUDIT_FAIL_SILENT)
-            //   - pid:          1234 (audit daemon PID receiving audit records)
-            //   - rateLimit:    100 (messages/sec limit)
-            //   - backlogLimit: 8192 (kernel audit queue depth)
+            // After (netlink4java — live update equivalent of `auditctl -e 1 -r 100 -b 8192`):
+            //   AuditManager.AuditStatus liveStatus = new AuditManager.AuditStatus(
+            //       AuditManager.AUDIT_STATUS_ENABLED
+            //           | AuditManager.AUDIT_STATUS_RATE_LIMIT
+            //           | AuditManager.AUDIT_STATUS_BACKLOG_LIMIT,
+            //       1, 0, 0, 100, 8192
+            //   );
+            //   audit.setStatus(liveStatus, 2000); // omits AUDIT_STATUS_PID so auditd PID is untouched
+            //
+            // Offline codec demo below round-trips a separate synthetic 24-byte `struct audit_status`
+            // record (including a sample PID field) purely in off-heap memory:
             // -------------------------------------------------------------------------------------
-            AuditManager.AuditStatus status = new AuditManager.AuditStatus(
+            AuditManager.AuditStatus offlineSample = new AuditManager.AuditStatus(
                 AuditManager.AUDIT_STATUS_ENABLED | AuditManager.AUDIT_STATUS_PID,
                 1, 0, 1234, 100, 8192
             );
-            MemorySegment statusSeg = status.toSegment(arena);
+            MemorySegment statusSeg = offlineSample.toSegment(arena);
             AuditManager.AuditStatus roundTripped = AuditManager.AuditStatus.fromSegment(statusSeg);
             System.out.println("Decoded AuditStatus: enabled=" + roundTripped.enabled() + ", pid=" + roundTripped.pid());
 

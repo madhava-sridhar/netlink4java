@@ -47,20 +47,25 @@ import java.util.List;
  *     <tr><td>{@code ip route show}</td><td>{@link RouteManager#listRoutes(byte)}</td></tr>
  *     <tr><td>{@code ip neigh show}</td><td>{@link RouteManager#listNeighbors(byte)}</td></tr>
  *     <tr><td>{@code ip rule add fwmark 0x10 table 100 priority 1000}</td><td>{@link RouteManager#addRule(RouteManager.PolicyRuleSpec)}</td></tr>
- *     <tr><td>{@code tc qdisc add dev eth0 root handle 1: fq_codel}</td><td>{@link RouteManager#addQdisc(int, int, int, String, java.util.function.Consumer)}</td></tr>
- *     <tr><td>{@code nft add table inet filter}</td><td>{@link NftablesManager#createTable(byte, String)}</td></tr>
- *     <tr><td>{@code nft add chain inet filter input '{ type filter hook input priority 0; policy accept; }'}</td><td>{@link NftablesManager#createBaseChain(byte, String, String, String, NftablesManager.ChainHook, int)}</td></tr>
- *     <tr><td>{@code nft add rule inet filter input counter accept}</td><td>{@link NftablesManager#addRule(byte, String, String, List)}</td></tr>
+ *     <tr><td>{@code tc qdisc replace dev eth0 root handle 1: fq_codel}</td><td>{@link RouteManager#addQdisc(int, int, int, String, java.util.function.Consumer)} ({@code NLM_F_CREATE | NLM_F_REPLACE})</td></tr>
+ *     <tr><td>{@code nft add table inet netlink4java_example}</td><td>{@link NftablesManager#createTable(byte, String)}</td></tr>
+ *     <tr><td>{@code nft add chain inet netlink4java_example example_input '{ type filter hook input priority 0; policy accept; }'}</td><td>{@link NftablesManager#createBaseChain(byte, String, String, String, NftablesManager.ChainHook, int)}</td></tr>
+ *     <tr><td>{@code nft add rule inet netlink4java_example example_input counter accept}</td><td>{@link NftablesManager#addRule(byte, String, String, List)}</td></tr>
  *     <tr><td>{@code nft list tables inet}</td><td>{@link NftablesManager#listTables(byte)}</td></tr>
  *   </tbody>
  * </table>
  *
- * <p><b>Note on live kernel mutations:</b> These facade methods transmit live requests to the Linux
- * kernel and await kernel ACKs / multi-part dumps directly over {@code AF_NETLINK} sockets—no
+ * <p><b>Warning — live kernel mutations:</b> These facade methods transmit live requests to the
+ * Linux kernel and await kernel ACKs / multi-part dumps directly over {@code AF_NETLINK} sockets—no
  * child process forks, no shell quoting bugs, and no stdout text scraping. Modifying interfaces,
- * routes, qdiscs, or nftables rules typically requires {@code CAP_NET_ADMIN} (or root). For
- * high-concurrency virtual-thread workloads, prefer the non-blocking {@code build*Request(...)}
- * methods paired with {@link com.network.netlink.core.NetlinkReader}.
+ * routes, qdiscs, or nftables rules typically requires {@code CAP_NET_ADMIN} (or root) and alters
+ * host network state. Run this example only in an isolated test namespace/VM, pass an explicit
+ * test interface name as {@code args[0]} (defaults to {@code "eth0"} and aborts if not found), and
+ * note that nftables operations target a dedicated example-owned table
+ * ({@code inet netlink4java_example} / {@code example_input}) rather than {@code inet filter} and
+ * skip mutation if that table already exists. For high-concurrency virtual-thread single-response
+ * requests, prefer the non-blocking {@code build*Request(...)} methods paired with
+ * {@link com.network.netlink.core.NetlinkReader}.
  *
  * <p><b>Requirements:</b> Linux kernel with {@code AF_NETLINK} support and JVM flag
  * {@code --enable-native-access=ALL-UNNAMED}. On non-Linux systems,
@@ -69,10 +74,13 @@ import java.util.List;
  *
  * <pre>{@code
  * mvn compile
- * java --enable-native-access=ALL-UNNAMED -cp target/classes com.network.netlink.examples.RouteAndNftablesExample
+ * java --enable-native-access=ALL-UNNAMED -cp target/classes com.network.netlink.examples.RouteAndNftablesExample eth0
  * }</pre>
  */
 public final class RouteAndNftablesExample {
+
+    private static final String EXAMPLE_NFT_TABLE = "netlink4java_example";
+    private static final String EXAMPLE_NFT_CHAIN = "example_input";
 
     private RouteAndNftablesExample() {
     }
@@ -80,9 +88,12 @@ public final class RouteAndNftablesExample {
     /**
      * Runs the Classic Netlink networking migration example on Linux.
      *
-     * @param args unused command-line arguments
+     * @param args optional target interface name in {@code args[0]} (defaults to {@code "eth0"})
      */
     public static void main(String[] args) {
+        String targetIfName = (args != null && args.length > 0 && !args[0].isBlank())
+            ? args[0]
+            : "eth0";
         // -----------------------------------------------------------------------------------------
         // Step 0: Open RouteManager (NETLINK_ROUTE) and NftablesManager (NETLINK_NETFILTER) as one
         // AutoCloseable unit. Rolls back RouteManager automatically if NftablesManager fails.
@@ -106,17 +117,24 @@ public final class RouteAndNftablesExample {
             //
             // After (netlink4java): typed LinkInfo records directly from RTM_GETLINK dump.
             // -------------------------------------------------------------------------------------
-            int targetIfIndex = 2; // fallback illustrative non-loopback interface index
             Result<List<RouteManager.LinkInfo>, String> linksRes = routes.listLinks();
-            if (linksRes instanceof Result.Success<List<RouteManager.LinkInfo>, String>(var links)) {
-                for (RouteManager.LinkInfo link : links) {
-                    System.out.printf("Link %d: %s mtu=%d up=%s%n",
-                        link.index(), link.name(), link.mtu(), link.isUp());
-                    if ("eth0".equals(link.name())) {
-                        targetIfIndex = link.index();
-                    }
+            if (linksRes instanceof Result.Failure<List<RouteManager.LinkInfo>, String>(var err)) {
+                System.err.println("Could not list interfaces (`ip link show`): " + err);
+                return;
+            }
+            Integer resolvedIfIndex = null;
+            for (RouteManager.LinkInfo link : linksRes.getOrThrow()) {
+                System.out.printf("Link %d: %s mtu=%d up=%s%n",
+                    link.index(), link.name(), link.mtu(), link.isUp());
+                if (targetIfName.equals(link.name())) {
+                    resolvedIfIndex = link.index();
                 }
             }
+            if (resolvedIfIndex == null) {
+                System.err.println("Target interface '" + targetIfName + "' not found; skipping live link/route/qdisc mutations.");
+                return;
+            }
+            int targetIfIndex = resolvedIfIndex;
 
             // -------------------------------------------------------------------------------------
             // 2. Interface state, MTU, and virtual links (replaces `ip link set` / `ip link add`)
@@ -153,7 +171,12 @@ public final class RouteAndNftablesExample {
             // After (netlink4java): RTM_NEWROUTE / RTM_GETROUTE / RTM_GETNEIGH.
             // -------------------------------------------------------------------------------------
             Result<Void, String> addRoute = routes.addRoute(
-                "192.168.100.0", 24, "10.0.0.1", targetIfIndex, 100, RtNetlinkHeader.RT_TABLE_MAIN
+                "192.168.100.0",
+                24,
+                "10.0.0.1",
+                targetIfIndex,
+                100,
+                Byte.toUnsignedInt(RtNetlinkHeader.RT_TABLE_MAIN)
             );
             Result<List<RouteManager.RouteInfo>, String> routeList = routes.listRoutes(RtNetlinkHeader.AF_INET);
             Result<List<RouteManager.NeighborInfo>, String> neighList = routes.listNeighbors(RtNetlinkHeader.AF_INET);
@@ -179,12 +202,13 @@ public final class RouteAndNftablesExample {
             Result<Void, String> addPolicyRule = routes.addRule(ruleSpec);
 
             // -------------------------------------------------------------------------------------
-            // 6. Traffic Control qdisc (replaces `tc qdisc add`)
+            // 6. Traffic Control qdisc (replaces `tc qdisc replace`)
             //
             // Before:
-            //   tc qdisc add dev eth0 root handle 1: fq_codel
+            //   tc qdisc replace dev eth0 root handle 1: fq_codel
             //
-            // After (netlink4java): RTM_NEWQDISC with RtNetlinkHeader.tcMakeHandle(1, 0).
+            // After (netlink4java): RTM_NEWQDISC with NLM_F_CREATE | NLM_F_REPLACE (replaces any
+            // existing root qdisc on targetIfIndex rather than failing if one already exists).
             // -------------------------------------------------------------------------------------
             Result<Void, String> addQdisc = routes.addQdisc(
                 targetIfIndex,
@@ -197,32 +221,48 @@ public final class RouteAndNftablesExample {
             // -------------------------------------------------------------------------------------
             // 7. nftables firewall rules (replaces `nft add table/chain/rule` & `nft list tables`)
             //
+            // Targets a dedicated example-owned table/chain (inet netlink4java_example /
+            // example_input) instead of modifying a host's existing `inet filter` table, and skips
+            // mutation if that table already exists.
+            //
             // Before:
-            //   nft add table inet filter
-            //   nft add chain inet filter input '{ type filter hook input priority 0; policy accept; }'
-            //   nft add rule inet filter input counter accept
             //   nft list tables inet
+            //   nft add table inet netlink4java_example
+            //   nft add chain inet netlink4java_example example_input \
+            //       '{ type filter hook input priority 0; policy accept; }'
+            //   nft add rule inet netlink4java_example example_input counter accept
             //
             // After (netlink4java): atomic NFNL_MSG_BATCH_BEGIN/END transactions over NETLINK_NETFILTER.
             // -------------------------------------------------------------------------------------
-            Result<Void, String> addTable = nftables.createTable(NftablesManager.NFPROTO_INET, "filter");
-            Result<Void, String> addChain = nftables.createBaseChain(
-                NftablesManager.NFPROTO_INET,
-                "filter",
-                "input",
-                "filter",
-                new NftablesManager.ChainHook(NftablesManager.NF_INET_LOCAL_IN, 0, null),
-                NftablesManager.NF_ACCEPT
-            );
-            Result<Void, String> addNftRule = nftables.addRule(
-                NftablesManager.NFPROTO_INET,
-                "filter",
-                "input",
-                List.of(
-                    NftablesManager.RuleExpression.counter(0L, 0L),
-                    NftablesManager.RuleExpression.verdict(NftablesManager.NF_ACCEPT, null)
-                )
-            );
+            Result<List<NftablesManager.TableInfo>, String> existingTables =
+                nftables.listTables(NftablesManager.NFPROTO_INET);
+            boolean exampleTableExists =
+                existingTables instanceof Result.Success<List<NftablesManager.TableInfo>, String>(var list)
+                    && list.stream().anyMatch(t -> EXAMPLE_NFT_TABLE.equals(t.name()));
+
+            Result<Void, String> addTable = Result.failure("Skipped: " + EXAMPLE_NFT_TABLE + " already exists");
+            Result<Void, String> addChain = addTable;
+            Result<Void, String> addNftRule = addTable;
+            if (existingTables.isSuccess() && !exampleTableExists) {
+                addTable = nftables.createTable(NftablesManager.NFPROTO_INET, EXAMPLE_NFT_TABLE);
+                addChain = nftables.createBaseChain(
+                    NftablesManager.NFPROTO_INET,
+                    EXAMPLE_NFT_TABLE,
+                    EXAMPLE_NFT_CHAIN,
+                    "filter",
+                    new NftablesManager.ChainHook(NftablesManager.NF_INET_LOCAL_IN, 0, null),
+                    NftablesManager.NF_ACCEPT
+                );
+                addNftRule = nftables.addRule(
+                    NftablesManager.NFPROTO_INET,
+                    EXAMPLE_NFT_TABLE,
+                    EXAMPLE_NFT_CHAIN,
+                    List.of(
+                        NftablesManager.RuleExpression.counter(0L, 0L),
+                        NftablesManager.RuleExpression.verdict(NftablesManager.NF_ACCEPT, null)
+                    )
+                );
+            }
             Result<List<NftablesManager.TableInfo>, String> tables =
                 nftables.listTables(NftablesManager.NFPROTO_INET);
 
@@ -234,7 +274,7 @@ public final class RouteAndNftablesExample {
             System.out.println("ip route show count: " + routeList.map(List::size));
             System.out.println("ip neigh show count: " + neighList.map(List::size));
             System.out.println("ip rule add:         " + addPolicyRule.isSuccess());
-            System.out.println("tc qdisc add:        " + addQdisc.isSuccess());
+            System.out.println("tc qdisc replace:    " + addQdisc.isSuccess());
             System.out.println("nft add table:       " + addTable.isSuccess());
             System.out.println("nft add chain:       " + addChain.isSuccess());
             System.out.println("nft add rule:        " + addNftRule.isSuccess());
