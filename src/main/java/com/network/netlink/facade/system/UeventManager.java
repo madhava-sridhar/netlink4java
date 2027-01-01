@@ -157,12 +157,15 @@ public final class UeventManager implements AutoCloseable {
                 MemorySegment hdrSeg = MemorySegment.ofArray(raw);
                 int propsOff = hdrSeg.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_OFF_OFFSET);
                 int propsLen = hdrSeg.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_LEN_OFFSET);
-                if (propsOff < LIBUDEV_HEADER_MIN_LEN || propsOff > raw.length || propsLen < 0) {
+                if (propsOff < LIBUDEV_HEADER_MIN_LEN
+                    || propsOff > raw.length
+                    || propsLen < 0
+                    || propsLen > raw.length - propsOff) {
                     return Result.failure("Malformed libudev monitor header: properties_off=" + propsOff
-                        + ", properties_len=" + propsLen);
+                        + ", properties_len=" + propsLen + ", available=" + raw.length);
                 }
                 pos = propsOff;
-                len = propsLen == 0 ? raw.length : Math.min(raw.length, propsOff + propsLen);
+                len = propsLen == 0 ? raw.length : propsOff + propsLen;
                 header = "libudev";
                 headerCaptured = true;
             }
@@ -256,12 +259,15 @@ public final class UeventManager implements AutoCloseable {
             if (hasLibudevPrefix(buffer, bytesRead)) {
                 int propsOff = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_OFF_OFFSET);
                 int propsLen = buffer.get(ValueLayout.JAVA_INT_UNALIGNED, LIBUDEV_PROPERTIES_LEN_OFFSET);
-                if (propsOff < LIBUDEV_HEADER_MIN_LEN || propsOff > bytesRead || propsLen < 0) {
+                if (propsOff < LIBUDEV_HEADER_MIN_LEN
+                    || propsOff > bytesRead
+                    || propsLen < 0
+                    || propsLen > bytesRead - propsOff) {
                     return Result.failure("Malformed libudev monitor header: properties_off=" + propsOff
-                        + ", properties_len=" + propsLen);
+                        + ", properties_len=" + propsLen + ", available=" + bytesRead);
                 }
                 pos = propsOff;
-                limit = propsLen == 0 ? bytesRead : Math.min(bytesRead, (long) propsOff + propsLen);
+                limit = propsLen == 0 ? bytesRead : (long) propsOff + propsLen;
             }
 
             // Scan directly off-heap without copying the full datagram; early termination

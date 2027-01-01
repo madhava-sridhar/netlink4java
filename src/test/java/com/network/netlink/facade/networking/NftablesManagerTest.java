@@ -33,6 +33,7 @@ import org.junit.jupiter.api.condition.OS;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -97,6 +98,55 @@ class NftablesManagerTest {
 
             assertTrue(manager.buildBatch(arena, List.of()).isFailure());
             assertTrue(manager.executeBatch(List.of(tableMsg, chainMsg)).isSuccess());
+        }
+    }
+
+    @Test
+    @DisplayName("should assign distinct batch control sequences without mutating caller operation buffers")
+    void shouldAssignDistinctBatchEndSeqAndPreserveOperationSequences() {
+        try (NftablesManager freshManager = new NftablesManager(null);
+             Arena arena = Arena.ofConfined()) {
+
+            // External operation buffers whose sequences collide with freshManager's initial counter (1, 2)
+            MemorySegment opSeq1 = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWTABLE))
+                .flags((short) (NftablesManager.NLM_F_REQUEST | NftablesManager.NLM_F_ACK | NftablesManager.NLM_F_CREATE))
+                .sequence(1)
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_TABLE_NAME, "t1")
+                .build(arena).getOrThrow();
+            MemorySegment opSeq2 = NetlinkMessageBuilder.create(
+                    NftablesManager.nftMsgType(NftablesManager.NFNL_SUBSYS_NFTABLES, NftablesManager.NFT_MSG_NEWTABLE))
+                .flags((short) (NftablesManager.NLM_F_REQUEST | NftablesManager.NLM_F_ACK | NftablesManager.NLM_F_CREATE))
+                .sequence(2)
+                .nfgenHeader(NftablesManager.NFPROTO_INET, NetlinkLayouts.NFNETLINK_V0, (short) 0)
+                .attrString(NftablesManager.NFTA_TABLE_NAME, "t2")
+                .build(arena).getOrThrow();
+
+            NftablesManager.PreparedBatch prepared = freshManager.prepareBatch(arena, List.of(opSeq1, opSeq2)).getOrThrow();
+            List<NetlinkMessageParser.ParsedMessage> msgs =
+                NetlinkMessageParser.parseMessages(prepared.buffer(), prepared.buffer().byteSize()).getOrThrow();
+
+            assertEquals(4, msgs.size());
+            // Operation buffer sequences are preserved unchanged
+            assertEquals(1, opSeq1.get(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_SEQ_OFFSET));
+            assertEquals(2, opSeq2.get(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_SEQ_OFFSET));
+            assertEquals(1, msgs.get(1).sequence());
+            assertEquals(2, msgs.get(2).sequence());
+
+            // Control BEGIN/END sequences are distinct from every operation sequence and from each other
+            assertEquals(prepared.beginSeq(), msgs.get(0).sequence());
+            assertEquals(prepared.endSeq(), msgs.get(3).sequence());
+            assertNotEquals(1, prepared.beginSeq());
+            assertNotEquals(2, prepared.beginSeq());
+            assertNotEquals(1, prepared.endSeq());
+            assertNotEquals(2, prepared.endSeq());
+            assertNotEquals(prepared.beginSeq(), prepared.endSeq());
+
+            // Malformed operation buffer fails cleanly before transmission
+            MemorySegment badOp = arena.allocate(16);
+            badOp.set(ValueLayout.JAVA_INT_UNALIGNED, NetlinkLayouts.NLMSG_LEN_OFFSET, 4); // < NLMSG_HDRLEN
+            assertTrue(freshManager.executeBatch(List.of(badOp)).isFailure());
         }
     }
 
@@ -175,6 +225,25 @@ class NftablesManagerTest {
             assertEquals(NftablesManager.NF_INET_LOCAL_IN, chains.getFirst().hookNum());
             assertEquals(-100, chains.getFirst().priority());
             assertEquals(NftablesManager.NF_DROP, chains.getFirst().policy());
+
+            // listChains table filtering preserves all tables when null/blank and filters by ChainInfo.table() otherwise
+            MemorySegment natChainMsg = manager.buildCreateChainRequest(
+                NftablesManager.NFPROTO_INET, "nat", "prerouting", arena
+            ).getOrThrow();
+            MemorySegment multiTableChains = NetlinkMessageBuilder.concat(arena, List.of(chainMsg, natChainMsg)).getOrThrow();
+            var parsedMultiChains = NftablesManager.parseChains(multiTableChains, multiTableChains.byteSize()).getOrThrow();
+            assertEquals(2, parsedMultiChains.size());
+            assertEquals(2, NftablesManager.filterChainsByTable(parsedMultiChains, null).size());
+            assertEquals(2, NftablesManager.filterChainsByTable(parsedMultiChains, "   ").size());
+            var filterOnly = NftablesManager.filterChainsByTable(parsedMultiChains, "filter");
+            assertEquals(1, filterOnly.size());
+            assertEquals("filter", filterOnly.getFirst().table());
+            assertEquals("input", filterOnly.getFirst().name());
+            var natOnly = NftablesManager.filterChainsByTable(parsedMultiChains, "nat");
+            assertEquals(1, natOnly.size());
+            assertEquals("nat", natOnly.getFirst().table());
+            assertEquals("prerouting", natOnly.getFirst().name());
+            assertTrue(NftablesManager.filterChainsByTable(parsedMultiChains, "other").isEmpty());
 
             // Rules CRUD & parser
             var exprs = List.of(

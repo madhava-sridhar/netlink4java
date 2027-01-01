@@ -508,6 +508,84 @@ class RouteManagerTest {
     }
 
     @Test
+    @DisplayName("should serialize concurrent dump and mutation exchanges so ACKs cannot be stolen")
+    void shouldSerializeConcurrentDumpAndMutationExchanges() throws Throwable {
+        java.lang.foreign.Linker linker = java.lang.foreign.Linker.nativeLinker();
+        MemorySegment sym = linker.defaultLookup().find("socketpair").orElseThrow();
+        java.lang.invoke.MethodHandle socketpair = linker.downcallHandle(
+            sym,
+            java.lang.foreign.FunctionDescriptor.of(
+                java.lang.foreign.ValueLayout.JAVA_INT,
+                java.lang.foreign.ValueLayout.JAVA_INT,
+                java.lang.foreign.ValueLayout.JAVA_INT,
+                java.lang.foreign.ValueLayout.JAVA_INT,
+                java.lang.foreign.ValueLayout.ADDRESS
+            )
+        );
+        int fd0;
+        int fd1;
+        try (Arena pairArena = Arena.ofConfined()) {
+            MemorySegment fds = pairArena.allocate(java.lang.foreign.ValueLayout.JAVA_INT, 2);
+            assertEquals(0, (int) socketpair.invokeExact(1, 2, 0, fds));
+            fd0 = fds.getAtIndex(java.lang.foreign.ValueLayout.JAVA_INT, 0);
+            fd1 = fds.getAtIndex(java.lang.foreign.ValueLayout.JAVA_INT, 1);
+        }
+
+        java.lang.reflect.Constructor<com.network.netlink.core.NetlinkSocket> sockCtor =
+            com.network.netlink.core.NetlinkSocket.class.getDeclaredConstructor(int.class, int.class, boolean.class);
+        sockCtor.setAccessible(true);
+
+        try (com.network.netlink.core.NetlinkSocket peer = sockCtor.newInstance(fd0, 4096, false);
+             com.network.netlink.core.NetlinkSocket local = sockCtor.newInstance(fd1, 4096, false);
+             RouteManager manager = new RouteManager(local);
+             Arena arena = Arena.ofConfined()) {
+
+            var dumpResult = new java.util.concurrent.atomic.AtomicReference<Result<List<RouteManager.RouteInfo>, String>>();
+            var mutResult = new java.util.concurrent.atomic.AtomicReference<Result<Void, String>>();
+
+            Thread dumpThread = Thread.ofPlatform().start(() -> dumpResult.set(manager.listRoutes(RtNetlinkHeader.AF_INET)));
+            com.network.netlink.core.NetlinkSocket.ReceivedDatagram dumpReqDg = peer.receive(2000).getOrThrow();
+            assertTrue(!dumpReqDg.isEmpty());
+            int dumpSeq = NetlinkMessageParser.parseMessages(dumpReqDg.data(), dumpReqDg.bytesRead())
+                .getOrThrow().getFirst().sequence();
+
+            // Launch concurrent setInterfaceUp while dump is awaiting replies
+            Thread mutThread = Thread.ofPlatform().start(() -> mutResult.set(manager.setInterfaceUp(2, true)));
+            Thread.sleep(30);
+            // Mutation must wait for dump exchange to finish before transmitting
+            assertTrue(peer.receiveNonBlocking().getOrThrow().isEmpty());
+
+            // Complete dump with NLMSG_DONE
+            MemorySegment zeroStatus = arena.allocate(4, 4);
+            zeroStatus.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, 0);
+            MemorySegment doneMsg = NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_DONE)
+                .flags(NetlinkMessageParser.NLM_F_MULTI)
+                .sequence(dumpSeq)
+                .rawHeader(zeroStatus)
+                .build(arena).getOrThrow();
+            assertTrue(peer.send(doneMsg).isSuccess());
+            dumpThread.join(2000);
+            assertTrue(dumpResult.get() != null && dumpResult.get().isSuccess(), () -> "Dump failed: " + dumpResult.get());
+
+            // Now mutation transmits and receives its ACK cleanly
+            com.network.netlink.core.NetlinkSocket.ReceivedDatagram mutReqDg = peer.receive(2000).getOrThrow();
+            assertTrue(!mutReqDg.isEmpty());
+            int mutSeq = NetlinkMessageParser.parseMessages(mutReqDg.data(), mutReqDg.bytesRead())
+                .getOrThrow().getFirst().sequence();
+            MemorySegment ackPayload = arena.allocate(20, 4);
+            ackPayload.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 0L, 0);
+            ackPayload.set(java.lang.foreign.ValueLayout.JAVA_INT_UNALIGNED, 12L, mutSeq);
+            MemorySegment ackMsg = NetlinkMessageBuilder.create(NetlinkMessageParser.NLMSG_ERROR)
+                .sequence(mutSeq)
+                .rawHeader(ackPayload)
+                .build(arena).getOrThrow();
+            assertTrue(peer.send(ackMsg).isSuccess());
+            mutThread.join(2000);
+            assertTrue(mutResult.get() != null && mutResult.get().isSuccess(), () -> "Mutation failed: " + mutResult.get());
+        }
+    }
+
+    @Test
     @EnabledOnOs(OS.LINUX)
     @Tag("linux")
     @DisplayName("should open live NETLINK_ROUTE socket on Linux")

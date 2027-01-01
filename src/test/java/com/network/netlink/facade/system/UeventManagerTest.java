@@ -164,6 +164,22 @@ class UeventManagerTest {
         }).isSuccess());
         assertEquals("nvme0n1", seen.get("DEVNAME"));
         assertEquals("disk", seen.get("DEVTYPE"));
+
+        // Truncated libudev properties_len (exceeds available bytes after properties_off) must fail
+        byte[] truncatedFrame = frame.clone();
+        MemorySegment truncatedSeg = MemorySegment.ofArray(truncatedFrame);
+        truncatedSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 20, propsBytes.length + 1);
+        assertTrue(UeventManager.Uevent.fromBytes(truncatedFrame).isFailure());
+        assertTrue(UeventManager.Uevent.fromSegment(truncatedSeg, truncatedFrame.length).isFailure());
+        assertTrue(UeventManager.Uevent.forEachProperty(truncatedSeg, truncatedFrame.length, (k, v) -> true).isFailure());
+
+        // Integer-overflow-inducing properties_len (Integer.MAX_VALUE) must also fail cleanly
+        byte[] overflowFrame = frame.clone();
+        MemorySegment overflowSeg = MemorySegment.ofArray(overflowFrame);
+        overflowSeg.set(ValueLayout.JAVA_INT_UNALIGNED, 20, Integer.MAX_VALUE);
+        assertTrue(UeventManager.Uevent.fromBytes(overflowFrame).isFailure());
+        assertTrue(UeventManager.Uevent.fromSegment(overflowSeg, overflowFrame.length).isFailure());
+        assertTrue(UeventManager.Uevent.forEachProperty(overflowSeg, overflowFrame.length, (k, v) -> true).isFailure());
     }
 
     @Test

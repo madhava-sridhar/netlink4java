@@ -158,6 +158,8 @@ public final class OpenVSwitchManager implements AutoCloseable {
     public static final short OVS_FLOW_ATTR_PROBE = 8;
     public static final short OVS_FLOW_ATTR_UFID = 9;
     public static final short OVS_FLOW_ATTR_UFID_FLAGS = 10;
+    /** Maximum length in bytes of an OVS flow UFID ({@code MAX_UFID_LENGTH} in {@code <linux/openvswitch.h>}). */
+    public static final int MAX_UFID_LENGTH = 16;
 
     // Common OVS key & action attributes (<linux/openvswitch.h>)
     public static final short OVS_KEY_ATTR_PRIORITY = 2;
@@ -596,8 +598,8 @@ public final class OpenVSwitchManager implements AutoCloseable {
         if (dpIfIndex <= 0) {
             return Result.failure("Datapath interface index must be positive: " + dpIfIndex);
         }
-        if (ufid == null || ufid.length == 0) {
-            return Result.failure("UFID must not be null or empty");
+        if (ufid == null || ufid.length < 1 || ufid.length > MAX_UFID_LENGTH) {
+            return Result.failure("UFID length must be between 1 and " + MAX_UFID_LENGTH + " bytes");
         }
         return buildOvsCommand(
             OVS_FLOW_CMD_DEL,
@@ -993,7 +995,13 @@ public final class OpenVSwitchManager implements AutoCloseable {
                     errorBox.message = attrErr;
                     return false;
                 }
-                Result<T, String> decoded = decoder.decode(dpIfIndex, cmd, attrRes.getOrThrow());
+                Result<T, String> decoded;
+                try {
+                    decoded = decoder.decode(dpIfIndex, cmd, attrRes.getOrThrow());
+                } catch (IndexOutOfBoundsException e) {
+                    errorBox.message = "Malformed OVS attribute payload: " + e.getMessage();
+                    return false;
+                }
                 if (decoded instanceof Result.Failure<T, String>(var decErr)) {
                     errorBox.message = decErr;
                     return false;

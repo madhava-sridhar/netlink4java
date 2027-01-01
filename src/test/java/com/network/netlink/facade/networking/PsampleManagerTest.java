@@ -298,6 +298,33 @@ class PsampleManagerTest {
             var doneMatch = PsampleManager.inspectGroupDumpDatagram(done77, done77.byteSize(), 77).getOrThrow();
             assertTrue(doneMatch.hasMatching());
             assertTrue(doneMatch.finished());
+
+            // Undersized scalar attributes in both sample and group decoders return Result.Failure instead of throwing
+            MemorySegment badOrigSize = NetlinkMessageBuilder.create((short) 28)
+                .genericHeader(PsampleManager.PSAMPLE_CMD_SAMPLE, (byte) 1, (short) 0)
+                .attrBytes(PsampleManager.PSAMPLE_ATTR_ORIGSIZE, new byte[] { 0x01, 0x02 })
+                .build(arena).getOrThrow();
+            assertTrue(manager.parseSamplePackets(badOrigSize, badOrigSize.byteSize()).isFailure());
+            var parsedBadOrigSize = NetlinkMessageParser.parseMessages(badOrigSize, badOrigSize.byteSize()).getOrThrow().getFirst();
+            assertTrue(manager.parseSamplePacket(parsedBadOrigSize).isFailure());
+
+            MemorySegment badIifIndex = NetlinkMessageBuilder.create((short) 28)
+                .genericHeader(PsampleManager.PSAMPLE_CMD_SAMPLE, (byte) 1, (short) 0)
+                .attrBytes(PsampleManager.PSAMPLE_ATTR_IIFINDEX, new byte[] { 0x01 })
+                .build(arena).getOrThrow();
+            assertTrue(manager.parseSamplePackets(badIifIndex, badIifIndex.byteSize()).isFailure());
+
+            MemorySegment badLatency = NetlinkMessageBuilder.create((short) 28)
+                .genericHeader(PsampleManager.PSAMPLE_CMD_SAMPLE, (byte) 1, (short) 0)
+                .attrBytes(PsampleManager.PSAMPLE_ATTR_LATENCY, new byte[] { 1, 2, 3, 4 })
+                .build(arena).getOrThrow();
+            assertTrue(manager.parseSamplePackets(badLatency, badLatency.byteSize()).isFailure());
+
+            MemorySegment badGroupRefCount = NetlinkMessageBuilder.create((short) 28)
+                .genericHeader(PsampleManager.PSAMPLE_CMD_NEW_GROUP, (byte) 1, (short) 0)
+                .attrBytes(PsampleManager.PSAMPLE_ATTR_GROUP_REFCOUNT, new byte[] { 0x01 })
+                .build(arena).getOrThrow();
+            assertTrue(manager.parseSampleGroups(badGroupRefCount, badGroupRefCount.byteSize()).isFailure());
             assertEquals(false, PsampleManager.inspectGroupDumpDatagram(done77, done77.byteSize(), 88).getOrThrow().finished());
         }
     }

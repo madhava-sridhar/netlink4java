@@ -218,8 +218,34 @@ class OpenVSwitchManagerTest {
                 arena
             ).isSuccess());
             assertTrue(manager.buildGetFlowByUfid(7, ufid, arena).isSuccess());
-            assertTrue(manager.buildDeleteFlowByUfid(7, ufid, arena).isSuccess());
-            assertTrue(manager.buildDeleteAllFlows(7, arena).isSuccess());
+
+            // Single-flow delete enforces 1..16 byte UFID bounds; unqualified delete remains exclusive to buildDeleteAllFlows
+            assertTrue(manager.buildDeleteFlowByUfid(7, null, arena).isFailure());
+            assertTrue(manager.buildDeleteFlowByUfid(7, new byte[0], arena).isFailure());
+            assertTrue(manager.buildDeleteFlowByUfid(7, new byte[OpenVSwitchManager.MAX_UFID_LENGTH + 1], arena).isFailure());
+
+            byte[] minUfid = new byte[] { 0x42 };
+            MemorySegment delMinFlow = manager.buildDeleteFlowByUfid(7, minUfid, arena).getOrThrow();
+            var delMinParsed = NetlinkMessageParser.parseMessages(delMinFlow, delMinFlow.byteSize()).getOrThrow().getFirst();
+            assertEquals(OpenVSwitchManager.OVS_FLOW_CMD_DEL, (byte) NetlinkLayouts.GENL_CMD.get(delMinParsed.payload()));
+            var delMinAttrs = OpenVSwitchManager.extractOvsAttributes(delMinParsed.payload()).getOrThrow();
+            assertEquals(1, delMinAttrs.size());
+            assertEquals(OpenVSwitchManager.OVS_FLOW_ATTR_UFID, delMinAttrs.getFirst().type());
+            assertEquals(1, delMinAttrs.getFirst().asBytes().length);
+            assertEquals((byte) 0x42, delMinAttrs.getFirst().asBytes()[0]);
+
+            MemorySegment delMaxFlow = manager.buildDeleteFlowByUfid(7, ufid, arena).getOrThrow();
+            var delMaxParsed = NetlinkMessageParser.parseMessages(delMaxFlow, delMaxFlow.byteSize()).getOrThrow().getFirst();
+            assertEquals(OpenVSwitchManager.OVS_FLOW_CMD_DEL, (byte) NetlinkLayouts.GENL_CMD.get(delMaxParsed.payload()));
+            var delMaxAttrs = OpenVSwitchManager.extractOvsAttributes(delMaxParsed.payload()).getOrThrow();
+            assertEquals(1, delMaxAttrs.size());
+            assertEquals(OpenVSwitchManager.OVS_FLOW_ATTR_UFID, delMaxAttrs.getFirst().type());
+            assertEquals(16, delMaxAttrs.getFirst().asBytes().length);
+
+            MemorySegment delAllFlows = manager.buildDeleteAllFlows(7, arena).getOrThrow();
+            var delAllParsed = NetlinkMessageParser.parseMessages(delAllFlows, delAllFlows.byteSize()).getOrThrow().getFirst();
+            assertEquals(OpenVSwitchManager.OVS_FLOW_CMD_DEL, (byte) NetlinkLayouts.GENL_CMD.get(delAllParsed.payload()));
+            assertTrue(OpenVSwitchManager.extractOvsAttributes(delAllParsed.payload()).getOrThrow().isEmpty());
 
             // Packet execute + upcall decode (OVS_PACKET_ATTR_KEY is mandatory)
             byte[] pkt = new byte[] { 0x45, 0x00, 0x00, 0x28 };
@@ -338,6 +364,34 @@ class OpenVSwitchManagerTest {
                 arena
             ).getOrThrow();
             assertTrue(manager.parseDatapaths(dataIntr, dataIntr.byteSize()).isFailure());
+
+            // Malformed scalar attribute values return Result.Failure instead of escaping unchecked
+            MemorySegment badDpFeatures = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_DP_CMD_NEW,
+                (short) 0,
+                7,
+                b -> b.attrBytes(OpenVSwitchManager.OVS_DP_ATTR_USER_FEATURES, new byte[] { 0x01 }),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parseDatapaths(badDpFeatures, badDpFeatures.byteSize()).isFailure());
+
+            MemorySegment badVportPortNo = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_VPORT_CMD_NEW,
+                (short) 0,
+                7,
+                b -> b.attrBytes(OpenVSwitchManager.OVS_VPORT_ATTR_PORT_NO, new byte[] { 0x01, 0x02 }),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parseVports(badVportPortNo, badVportPortNo.byteSize()).isFailure());
+
+            MemorySegment badFlowTcpFlags = manager.buildOvsCommand(
+                OpenVSwitchManager.OVS_FLOW_CMD_NEW,
+                (short) 0,
+                7,
+                b -> b.attrBytes(OpenVSwitchManager.OVS_FLOW_ATTR_TCP_FLAGS, new byte[0]),
+                arena
+            ).getOrThrow();
+            assertTrue(manager.parseFlows(badFlowTcpFlags, badFlowTcpFlags.byteSize()).isFailure());
         }
     }
 

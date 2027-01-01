@@ -211,7 +211,7 @@ public final class PsampleManager implements AutoCloseable {
         if (cmd != PSAMPLE_CMD_SAMPLE) {
             return Result.failure("Expected PSAMPLE_CMD_SAMPLE (" + PSAMPLE_CMD_SAMPLE + "), got cmd=" + Byte.toUnsignedInt(cmd));
         }
-        return genl.extractAttributes(message).map(PsampleManager::decodeSamplePacket);
+        return genl.extractAttributes(message).flatMap(PsampleManager::decodeSamplePacket);
     }
 
     /** Decodes all sampled packet messages in a raw Netlink receive buffer. */
@@ -263,7 +263,12 @@ public final class PsampleManager implements AutoCloseable {
                     errorBox.message = attrErr;
                     return false;
                 }
-                packets.add(decodeSamplePacket(attrsRes.getOrThrow()));
+                Result<SamplePacket, String> decodedRes = decodeSamplePacket(attrsRes.getOrThrow());
+                if (decodedRes instanceof Result.Failure<SamplePacket, String>(var decErr)) {
+                    errorBox.message = decErr;
+                    return false;
+                }
+                packets.add(decodedRes.getOrThrow());
                 return true;
             }
         );
@@ -347,18 +352,12 @@ public final class PsampleManager implements AutoCloseable {
                     errorBox.message = attrErr;
                     return false;
                 }
-                int groupId = 0;
-                int refCount = 0;
-                int groupSeq = 0;
-                for (NetlinkMessageParser.TlvAttribute a : attrsRes.getOrThrow()) {
-                    switch (a.maskedType()) {
-                        case PSAMPLE_ATTR_SAMPLE_GROUP -> groupId = a.asInt();
-                        case PSAMPLE_ATTR_GROUP_REFCOUNT -> refCount = a.asInt();
-                        case PSAMPLE_ATTR_GROUP_SEQ -> groupSeq = a.asInt();
-                        default -> { }
-                    }
+                Result<SampleGroupInfo, String> decodedRes = decodeSampleGroup(attrsRes.getOrThrow());
+                if (decodedRes instanceof Result.Failure<SampleGroupInfo, String>(var decErr)) {
+                    errorBox.message = decErr;
+                    return false;
                 }
-                groups.add(new SampleGroupInfo(groupId, refCount, groupSeq));
+                groups.add(decodedRes.getOrThrow());
                 return true;
             }
         );
@@ -524,7 +523,7 @@ public final class PsampleManager implements AutoCloseable {
         return null;
     }
 
-    private static SamplePacket decodeSamplePacket(List<NetlinkMessageParser.TlvAttribute> attrs) {
+    private static Result<SamplePacket, String> decodeSamplePacket(List<NetlinkMessageParser.TlvAttribute> attrs) {
         int iifIndex = 0;
         int oifIndex = 0;
         int origSize = 0;
@@ -540,26 +539,122 @@ public final class PsampleManager implements AutoCloseable {
         byte[] userCookie = new byte[0];
 
         for (NetlinkMessageParser.TlvAttribute a : attrs) {
-            switch (a.maskedType()) {
-                case PSAMPLE_ATTR_IIFINDEX -> iifIndex = readUnsignedShortOrInt(a);
-                case PSAMPLE_ATTR_OIFINDEX -> oifIndex = readUnsignedShortOrInt(a);
-                case PSAMPLE_ATTR_ORIGSIZE -> origSize = a.asInt();
-                case PSAMPLE_ATTR_SAMPLE_GROUP -> sampleGroup = a.asInt();
-                case PSAMPLE_ATTR_GROUP_SEQ -> groupSeq = a.asInt();
-                case PSAMPLE_ATTR_SAMPLE_RATE -> sampleRate = a.asInt();
+            short attrType = a.maskedType();
+            long size = a.value().byteSize();
+            switch (attrType) {
+                case PSAMPLE_ATTR_IIFINDEX -> {
+                    if (size < Short.BYTES) {
+                        return undersizedAttr(attrType, Short.BYTES, size);
+                    }
+                    iifIndex = readUnsignedShortOrInt(a);
+                }
+                case PSAMPLE_ATTR_OIFINDEX -> {
+                    if (size < Short.BYTES) {
+                        return undersizedAttr(attrType, Short.BYTES, size);
+                    }
+                    oifIndex = readUnsignedShortOrInt(a);
+                }
+                case PSAMPLE_ATTR_ORIGSIZE -> {
+                    if (size < Integer.BYTES) {
+                        return undersizedAttr(attrType, Integer.BYTES, size);
+                    }
+                    origSize = a.asInt();
+                }
+                case PSAMPLE_ATTR_SAMPLE_GROUP -> {
+                    if (size < Integer.BYTES) {
+                        return undersizedAttr(attrType, Integer.BYTES, size);
+                    }
+                    sampleGroup = a.asInt();
+                }
+                case PSAMPLE_ATTR_GROUP_SEQ -> {
+                    if (size < Integer.BYTES) {
+                        return undersizedAttr(attrType, Integer.BYTES, size);
+                    }
+                    groupSeq = a.asInt();
+                }
+                case PSAMPLE_ATTR_SAMPLE_RATE -> {
+                    if (size < Integer.BYTES) {
+                        return undersizedAttr(attrType, Integer.BYTES, size);
+                    }
+                    sampleRate = a.asInt();
+                }
                 case PSAMPLE_ATTR_DATA -> data = a.asBytes();
-                case PSAMPLE_ATTR_OUT_TC -> outTc = readUnsignedShortOrInt(a);
-                case PSAMPLE_ATTR_OUT_TC_OCC -> outTcOcc = a.asLong();
-                case PSAMPLE_ATTR_LATENCY -> latencyNs = a.asLong();
-                case PSAMPLE_ATTR_TIMESTAMP -> timestampNs = a.asLong();
-                case PSAMPLE_ATTR_PROTO -> proto = readUnsignedShortOrInt(a);
+                case PSAMPLE_ATTR_OUT_TC -> {
+                    if (size < Short.BYTES) {
+                        return undersizedAttr(attrType, Short.BYTES, size);
+                    }
+                    outTc = readUnsignedShortOrInt(a);
+                }
+                case PSAMPLE_ATTR_OUT_TC_OCC -> {
+                    if (size < Long.BYTES) {
+                        return undersizedAttr(attrType, Long.BYTES, size);
+                    }
+                    outTcOcc = a.asLong();
+                }
+                case PSAMPLE_ATTR_LATENCY -> {
+                    if (size < Long.BYTES) {
+                        return undersizedAttr(attrType, Long.BYTES, size);
+                    }
+                    latencyNs = a.asLong();
+                }
+                case PSAMPLE_ATTR_TIMESTAMP -> {
+                    if (size < Long.BYTES) {
+                        return undersizedAttr(attrType, Long.BYTES, size);
+                    }
+                    timestampNs = a.asLong();
+                }
+                case PSAMPLE_ATTR_PROTO -> {
+                    if (size < Short.BYTES) {
+                        return undersizedAttr(attrType, Short.BYTES, size);
+                    }
+                    proto = readUnsignedShortOrInt(a);
+                }
                 case PSAMPLE_ATTR_USER_COOKIE -> userCookie = a.asBytes();
                 default -> { }
             }
         }
-        return new SamplePacket(
+        return Result.success(new SamplePacket(
             iifIndex, oifIndex, origSize, sampleGroup, groupSeq, sampleRate,
             data, outTc, outTcOcc, latencyNs, timestampNs, proto, userCookie
+        ));
+    }
+
+    private static Result<SampleGroupInfo, String> decodeSampleGroup(List<NetlinkMessageParser.TlvAttribute> attrs) {
+        int groupId = 0;
+        int refCount = 0;
+        int groupSeq = 0;
+        for (NetlinkMessageParser.TlvAttribute a : attrs) {
+            short attrType = a.maskedType();
+            long size = a.value().byteSize();
+            switch (attrType) {
+                case PSAMPLE_ATTR_SAMPLE_GROUP -> {
+                    if (size < Integer.BYTES) {
+                        return undersizedAttr(attrType, Integer.BYTES, size);
+                    }
+                    groupId = a.asInt();
+                }
+                case PSAMPLE_ATTR_GROUP_REFCOUNT -> {
+                    if (size < Integer.BYTES) {
+                        return undersizedAttr(attrType, Integer.BYTES, size);
+                    }
+                    refCount = a.asInt();
+                }
+                case PSAMPLE_ATTR_GROUP_SEQ -> {
+                    if (size < Integer.BYTES) {
+                        return undersizedAttr(attrType, Integer.BYTES, size);
+                    }
+                    groupSeq = a.asInt();
+                }
+                default -> { }
+            }
+        }
+        return Result.success(new SampleGroupInfo(groupId, refCount, groupSeq));
+    }
+
+    private static <T> Result<T, String> undersizedAttr(short attrType, int expectedBytes, long actualBytes) {
+        return Result.failure(
+            "Malformed psample attribute " + Short.toUnsignedInt(attrType)
+                + ": expected at least " + expectedBytes + " bytes, got " + actualBytes
         );
     }
 

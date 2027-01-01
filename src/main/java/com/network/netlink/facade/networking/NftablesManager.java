@@ -28,7 +28,9 @@ import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -496,9 +498,13 @@ public final class NftablesManager implements AutoCloseable {
      * Builds an {@code NFNL_MSG_BATCH_BEGIN} control message for {@link #NFNL_SUBSYS_NFTABLES}.
      */
     public Result<MemorySegment, String> buildBatchBegin(Arena targetArena) {
+        return buildBatchBegin(sequence.getAndIncrement(), targetArena);
+    }
+
+    private Result<MemorySegment, String> buildBatchBegin(int seq, Arena targetArena) {
         return NetlinkMessageBuilder.create(NFNL_MSG_BATCH_BEGIN)
             .flags(NLM_F_REQUEST)
-            .sequence(sequence.getAndIncrement())
+            .sequence(seq)
             .portId(0)
             .nfgenHeader(NFPROTO_UNSPEC, NetlinkLayouts.NFNETLINK_V0, (short) NFNL_SUBSYS_NFTABLES)
             .build(targetArena);
@@ -521,27 +527,85 @@ public final class NftablesManager implements AutoCloseable {
             .build(targetArena);
     }
 
+    record PreparedBatch(MemorySegment buffer, int beginSeq, int endSeq) { }
+
     /**
      * Wraps one or more {@code nf_tables} mutation messages inside an atomic
      * {@code NFNL_MSG_BATCH_BEGIN ... NFNL_MSG_BATCH_END} transaction buffer.
      */
     public Result<MemorySegment, String> buildBatch(Arena targetArena, List<MemorySegment> operations) {
+        return prepareBatch(targetArena, operations).map(PreparedBatch::buffer);
+    }
+
+    Result<PreparedBatch, String> prepareBatch(Arena targetArena, List<MemorySegment> operations) {
         if (targetArena == null) {
             return Result.failure("Target Arena must not be null");
         }
         if (operations == null || operations.isEmpty()) {
             return Result.failure("Batch operations list must not be null or empty");
         }
-        int endSeq = sequence.getAndIncrement();
-        return buildBatchInternal(targetArena, operations, endSeq);
+        Result<Set<Integer>, String> opSeqRes = collectOperationSequences(operations);
+        if (opSeqRes instanceof Result.Failure<Set<Integer>, String>(var err)) {
+            return Result.failure(err);
+        }
+        Set<Integer> excluded = opSeqRes.getOrThrow();
+        int beginSeq = allocateDistinctSequence(excluded);
+        excluded.add(beginSeq);
+        int endSeq = allocateDistinctSequence(excluded);
+        Result<MemorySegment, String> batchRes = buildBatchInternal(targetArena, operations, beginSeq, endSeq);
+        if (batchRes instanceof Result.Failure<MemorySegment, String>(var err)) {
+            return Result.failure(err);
+        }
+        return Result.success(new PreparedBatch(batchRes.getOrThrow(), beginSeq, endSeq));
+    }
+
+    private int allocateDistinctSequence(Set<Integer> excluded) {
+        int candidate = sequence.getAndIncrement();
+        while (excluded.contains(candidate)) {
+            candidate = sequence.getAndIncrement();
+        }
+        return candidate;
+    }
+
+    private static Result<Set<Integer>, String> collectOperationSequences(List<MemorySegment> operations) {
+        Set<Integer> usedSequences = new HashSet<>();
+        long hdrSize = NetlinkLayouts.NLMSG_HDRLEN;
+        for (MemorySegment op : operations) {
+            if (op == null || op.equals(MemorySegment.NULL) || op.byteSize() < hdrSize) {
+                return Result.failure("Each message in batch must be at least " + hdrSize + " bytes");
+            }
+            long totalLen = op.byteSize();
+            long offset = 0L;
+            while (offset < totalLen) {
+                long remaining = totalLen - offset;
+                if (remaining < hdrSize) {
+                    return Result.failure("Truncated Netlink message header in batch operation at offset " + offset);
+                }
+                int msgLen = op.get(ValueLayout.JAVA_INT_UNALIGNED, offset + NetlinkLayouts.NLMSG_LEN_OFFSET);
+                if (msgLen < hdrSize || msgLen > remaining) {
+                    return Result.failure(
+                        "Invalid nlmsg_len (" + msgLen + ") in batch operation at offset " + offset
+                    );
+                }
+                int msgSeq = op.get(ValueLayout.JAVA_INT_UNALIGNED, offset + NetlinkLayouts.NLMSG_SEQ_OFFSET);
+                usedSequences.add(msgSeq);
+                long alignedStep = NetlinkLayouts.align4((long) msgLen);
+                if (alignedStep >= remaining) {
+                    break;
+                }
+                offset += alignedStep;
+            }
+        }
+        return Result.success(usedSequences);
     }
 
     private Result<MemorySegment, String> buildBatchInternal(
         Arena targetArena,
         List<MemorySegment> operations,
+        int beginSeq,
         int endSeq
     ) {
-        Result<MemorySegment, String> beginRes = buildBatchBegin(targetArena);
+        Result<MemorySegment, String> beginRes = buildBatchBegin(beginSeq, targetArena);
         if (beginRes instanceof Result.Failure<MemorySegment, String>(var err)) {
             return Result.failure(err);
         }
@@ -564,20 +628,20 @@ public final class NftablesManager implements AutoCloseable {
         if (operations == null || operations.isEmpty()) {
             return Result.failure("Batch operations list must not be null or empty");
         }
-        int endSeq = sequence.getAndIncrement();
         try (Arena batchArena = Arena.ofConfined()) {
-            Result<MemorySegment, String> batchRes = buildBatchInternal(batchArena, operations, endSeq);
-            if (batchRes instanceof Result.Failure<MemorySegment, String>(var err)) {
+            Result<PreparedBatch, String> batchRes = prepareBatch(batchArena, operations);
+            if (batchRes instanceof Result.Failure<PreparedBatch, String>(var err)) {
                 return Result.failure(err);
             }
+            PreparedBatch prepared = batchRes.getOrThrow();
             if (socket == null) {
                 return Result.success(null);
             }
-            Result<Long, String> sendRes = socket.send(batchRes.getOrThrow());
+            Result<Long, String> sendRes = socket.send(prepared.buffer());
             if (sendRes instanceof Result.Failure<Long, String>(var err)) {
                 return Result.failure(err);
             }
-            return socket.awaitAck(endSeq, DEFAULT_ACK_TIMEOUT_MS);
+            return socket.awaitAck(prepared.endSeq(), DEFAULT_ACK_TIMEOUT_MS);
         }
     }
 
@@ -813,7 +877,17 @@ public final class NftablesManager implements AutoCloseable {
     }
 
     public Result<List<ChainInfo>, String> listChains(byte family, String tableName) {
-        return dumpAndCollect(arena -> buildGetChainsRequest(family, tableName, arena), NftablesManager::parseChains);
+        return dumpAndCollect(arena -> buildGetChainsRequest(family, tableName, arena), NftablesManager::parseChains)
+            .map(chains -> filterChainsByTable(chains, tableName));
+    }
+
+    static List<ChainInfo> filterChainsByTable(List<ChainInfo> chains, String tableName) {
+        if (tableName == null || tableName.isBlank()) {
+            return chains;
+        }
+        return chains.stream()
+            .filter(chain -> tableName.equals(chain.table()))
+            .toList();
     }
 
     public static Result<List<ChainInfo>, String> parseChains(MemorySegment buffer, long bytesRead) {

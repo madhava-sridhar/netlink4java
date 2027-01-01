@@ -34,6 +34,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -205,6 +206,7 @@ public final class RouteManager implements AutoCloseable {
 
     private final NetlinkSocket socket;
     private final AtomicInteger sequence = new AtomicInteger(1);
+    private final ReentrantLock exchangeLock = new ReentrantLock();
 
     /** Decoded {@code RTM_NEWLINK} network interface entry. */
     public record LinkInfo(
@@ -391,14 +393,19 @@ public final class RouteManager implements AutoCloseable {
             }
             return Result.success(null);
         }
-        Result<Long, String> sendRes = socket.sendStaged(
-            totalLen,
-            buf -> writeSetInterfaceUp(buf, totalLen, seq, ifIndex, up)
-        );
-        if (sendRes instanceof Result.Failure<Long, String>(var err)) {
-            return Result.failure(err);
+        exchangeLock.lock();
+        try {
+            Result<Long, String> sendRes = socket.sendStaged(
+                totalLen,
+                buf -> writeSetInterfaceUp(buf, totalLen, seq, ifIndex, up)
+            );
+            if (sendRes instanceof Result.Failure<Long, String>(var err)) {
+                return Result.failure(err);
+            }
+            return socket.awaitAck(seq, DEFAULT_ACK_TIMEOUT_MS);
+        } finally {
+            exchangeLock.unlock();
         }
-        return socket.awaitAck(seq, DEFAULT_ACK_TIMEOUT_MS);
     }
 
     public Result<MemorySegment, String> buildSetInterfaceMtuRequest(int ifIndex, int mtu, Arena targetArena) {
@@ -1887,11 +1894,16 @@ public final class RouteManager implements AutoCloseable {
             }
             MemorySegment msg = reqRes.getOrThrow();
             int seq = (int) NetlinkLayouts.NLMSG_SEQ.get(msg);
-            Result<Long, String> sendRes = socket.send(msg);
-            if (sendRes instanceof Result.Failure<Long, String>(var err)) {
-                return Result.failure(err);
+            exchangeLock.lock();
+            try {
+                Result<Long, String> sendRes = socket.send(msg);
+                if (sendRes instanceof Result.Failure<Long, String>(var err)) {
+                    return Result.failure(err);
+                }
+                return socket.awaitAck(seq, DEFAULT_ACK_TIMEOUT_MS);
+            } finally {
+                exchangeLock.unlock();
             }
-            return socket.awaitAck(seq, DEFAULT_ACK_TIMEOUT_MS);
         }
     }
 
@@ -1909,64 +1921,69 @@ public final class RouteManager implements AutoCloseable {
             }
             MemorySegment reqMsg = reqRes.getOrThrow();
             int expectedSeq = (int) NetlinkLayouts.NLMSG_SEQ.get(reqMsg);
-            Result<Long, String> sendRes = socket.send(reqMsg);
-            if (sendRes instanceof Result.Failure<Long, String>(var err)) {
-                return Result.failure(err);
-            }
-            List<T> all = new ArrayList<>();
-            long deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
-            while (true) {
-                long remNanos = deadlineNanos - System.nanoTime();
-                if (remNanos <= 0L) {
-                    return Result.failure(
-                        "Timed out waiting for rtnetlink dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
-                    );
-                }
-                int remainingMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
-                Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(remainingMs);
-                if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
+            exchangeLock.lock();
+            try {
+                Result<Long, String> sendRes = socket.send(reqMsg);
+                if (sendRes instanceof Result.Failure<Long, String>(var err)) {
                     return Result.failure(err);
                 }
-                NetlinkSocket.ReceivedDatagram dg = recvRes.getOrThrow();
-                if (dg.isEmpty()) {
-                    return Result.failure(
-                        "Timed out waiting for rtnetlink dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
-                    );
-                }
-                Result<DumpDatagramMatch, String> matchRes =
-                    inspectDumpDatagram(dg.data(), dg.bytesRead(), expectedSeq);
-                if (matchRes instanceof Result.Failure<DumpDatagramMatch, String>(var err)) {
-                    return Result.failure(err);
-                }
-                DumpDatagramMatch match = matchRes.getOrThrow();
-                if (!match.hasMatching()) {
-                    // Ignore unrelated multicast notifications (seq=0) or stale sequence replies
-                    continue;
-                }
-                deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
+                List<T> all = new ArrayList<>();
+                long deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
+                while (true) {
+                    long remNanos = deadlineNanos - System.nanoTime();
+                    if (remNanos <= 0L) {
+                        return Result.failure(
+                            "Timed out waiting for rtnetlink dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
+                        );
+                    }
+                    int remainingMs = (int) Math.max(1L, Math.min(Integer.MAX_VALUE, (remNanos + 999_999L) / 1_000_000L));
+                    Result<NetlinkSocket.ReceivedDatagram, String> recvRes = socket.receive(remainingMs);
+                    if (recvRes instanceof Result.Failure<NetlinkSocket.ReceivedDatagram, String>(var err)) {
+                        return Result.failure(err);
+                    }
+                    NetlinkSocket.ReceivedDatagram dg = recvRes.getOrThrow();
+                    if (dg.isEmpty()) {
+                        return Result.failure(
+                            "Timed out waiting for rtnetlink dump completion after " + DEFAULT_DUMP_TIMEOUT_MS + " ms"
+                        );
+                    }
+                    Result<DumpDatagramMatch, String> matchRes =
+                        inspectDumpDatagram(dg.data(), dg.bytesRead(), expectedSeq);
+                    if (matchRes instanceof Result.Failure<DumpDatagramMatch, String>(var err)) {
+                        return Result.failure(err);
+                    }
+                    DumpDatagramMatch match = matchRes.getOrThrow();
+                    if (!match.hasMatching()) {
+                        // Ignore unrelated multicast notifications (seq=0) or stale sequence replies
+                        continue;
+                    }
+                    deadlineNanos = System.nanoTime() + (long) DEFAULT_DUMP_TIMEOUT_MS * 1_000_000L;
 
-                Result<List<T>, String> parsed;
-                if (!match.hasNonMatching()) {
-                    parsed = chunkParser.parse(dg.data(), dg.bytesRead());
-                } else {
-                    try (Arena filterArena = Arena.ofConfined()) {
-                        MemorySegment filtered =
-                            filterDatagramBySequence(dg.data(), dg.bytesRead(), expectedSeq, filterArena);
-                        parsed = chunkParser.parse(filtered, filtered.byteSize());
+                    Result<List<T>, String> parsed;
+                    if (!match.hasNonMatching()) {
+                        parsed = chunkParser.parse(dg.data(), dg.bytesRead());
+                    } else {
+                        try (Arena filterArena = Arena.ofConfined()) {
+                            MemorySegment filtered =
+                                filterDatagramBySequence(dg.data(), dg.bytesRead(), expectedSeq, filterArena);
+                            parsed = chunkParser.parse(filtered, filtered.byteSize());
+                        }
+                    }
+                    if (parsed instanceof Result.Failure<List<T>, String>(var err)) {
+                        if (!match.finished()) {
+                            drainRemainingDumpFrames(expectedSeq);
+                        }
+                        return Result.failure(err);
+                    }
+                    all.addAll(parsed.getOrThrow());
+                    if (match.finished()) {
+                        break;
                     }
                 }
-                if (parsed instanceof Result.Failure<List<T>, String>(var err)) {
-                    if (!match.finished()) {
-                        drainRemainingDumpFrames(expectedSeq);
-                    }
-                    return Result.failure(err);
-                }
-                all.addAll(parsed.getOrThrow());
-                if (match.finished()) {
-                    break;
-                }
+                return Result.success(Collections.unmodifiableList(all));
+            } finally {
+                exchangeLock.unlock();
             }
-            return Result.success(Collections.unmodifiableList(all));
         }
     }
 
