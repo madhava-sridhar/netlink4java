@@ -29,30 +29,34 @@ import java.lang.foreign.ValueLayout;
 import java.util.List;
 
 /**
- * Walkthrough of off-heap Netlink message construction, protocol header serialization,
+ * Walkthrough of low-level off-heap Netlink message construction, protocol header serialization,
  * and stream/TLV parsing using Java's Foreign Function &amp; Memory (Panama) API
  * ({@link Arena} and {@link MemorySegment}).
+ *
+ * <p><b>When to use this layer while migrating off shell commands:</b> For common Linux tools
+ * ({@code ip}, {@code tc}, {@code nft}, {@code ethtool}, {@code ovs-dpctl}, {@code auditctl},
+ * {@code udevadm}, {@code getdelays}), start with the typed facade managers shown in
+ * {@link RouteAndNftablesExample}, {@link GenericNetlinkExample}, and
+ * {@link SystemMonitoringExample}. Drop down to {@link NetlinkMessageBuilder} and
+ * {@link NetlinkMessageParser} when replacing a custom CLI or targeting a kernel Netlink subsystem
+ * that does not yet have a dedicated facade—every shell tool below builds these exact wire frames
+ * under the hood:
+ * <ul>
+ *   <li>{@code genl ctrl get name TASKSTATS} &rarr; {@code nlmsghdr} + {@code genlmsghdr} +
+ *       {@code CTRL_ATTR_FAMILY_NAME} TLV (Steps 1–2)</li>
+ *   <li>{@code ip link set dev eth0 up} &rarr; {@code struct ifinfomsg} via
+ *       {@link RtNetlinkHeader#linkToSegment} (Step 3)</li>
+ *   <li>{@code nft ...} &rarr; {@code struct nfgenmsg} via {@link NfNetlinkHeader#toSegment}
+ *       (Step 3)</li>
+ *   <li>Kernel exit status (replaces shell exit code + stderr) &rarr; {@code NLMSG_ERROR} ACK /
+ *       {@code -errno} via {@link NetlinkMessageParser#parseError} (Step 4)</li>
+ *   <li>Zero-allocation hot-path TX framing &rarr; {@link NetlinkMessageBuilder#buildInto}
+ *       (Step 5)</li>
+ * </ul>
  *
  * <p>Unlike live-socket examples, every operation here runs purely against off-heap native
  * memory buffers with zero kernel syscalls, so it executes identically on Linux, macOS, and
  * Windows.
- *
- * <p>This example demonstrates five stages:
- * <ol>
- *   <li><b>Message framing ({@link NetlinkMessageBuilder}):</b> Builds a Generic Netlink
- *       {@code nlctrl} request ({@code nlmsghdr} + {@code genlmsghdr} + 4-byte aligned
- *       {@code nlattr} TLV attributes) into an off-heap segment.</li>
- *   <li><b>Stream &amp; TLV parsing ({@link NetlinkMessageParser}):</b> Walks the serialized
- *       byte buffer, decodes the {@code nlmsghdr} and {@code genlmsghdr}, and extracts the
- *       C-string and 32-bit integer attributes.</li>
- *   <li><b>Classic protocol headers ({@link RtNetlinkHeader}, {@link NfNetlinkHeader}):</b>
- *       Round-trips {@code struct ifinfomsg} ({@code rtnetlink}) and {@code struct nfgenmsg}
- *       ({@code nfnetlink}, with big-endian {@code res_id}) through off-heap segments.</li>
- *   <li><b>{@code NLMSG_ERROR} ACK decoding:</b> Constructs a synthetic kernel ACK frame
- *       (errno {@code 0}) and decodes it via {@link NetlinkMessageParser#parseError}.</li>
- *   <li><b>Zero-allocation buffer reuse:</b> Serializes a new message directly into a
- *       pre-allocated off-heap TX buffer using {@link NetlinkMessageBuilder#buildInto}.</li>
- * </ol>
  *
  * <pre>{@code
  * mvn compile
@@ -76,7 +80,7 @@ public final class MessageFramingExample {
             // -------------------------------------------------------------------------------------
             // Step 1: Build a Generic Netlink message with 4-byte aligned TLV attributes.
             //
-            // Wire layout produced in `wireBuffer`:
+            // Wire equivalent of `genl ctrl get name TASKSTATS`:
             //   - nlmsghdr   (16 B): type=16 (GENL_ID_CTRL), flags=NLM_F_REQUEST|NLM_F_ACK,
             //                        seq=1, pid=0 (kernel)
             //   - genlmsghdr ( 4 B): cmd=3 (CTRL_CMD_GETFAMILY), version=1, reserved=0
@@ -99,9 +103,8 @@ public final class MessageFramingExample {
             // -------------------------------------------------------------------------------------
             // Step 2: Parse the Netlink message stream and extract TLV attributes.
             //
-            // parseMessages() walks one or more 4-byte aligned nlmsghdr frames in the buffer.
-            // Each ParsedMessage.payload() is a zero-copy slice starting right after the 16-byte
-            // nlmsghdr: the first 4 bytes are genlmsghdr, followed immediately by nlattr TLVs.
+            // Replaces regex-scraping stdout from `genl ctrl get`: parseMessages() walks 4-byte
+            // aligned nlmsghdr frames and extracts typed C-string / int32 TLV attributes directly.
             // -------------------------------------------------------------------------------------
             List<NetlinkMessageParser.ParsedMessage> messages =
                 NetlinkMessageParser.parseMessages(wireBuffer, wireBuffer.byteSize()).getOrThrow();
@@ -128,10 +131,10 @@ public final class MessageFramingExample {
             // -------------------------------------------------------------------------------------
             // Step 3: Serialize and decode classic protocol headers (rtnetlink & nfnetlink).
             //
-            // - RtNetlinkHeader.linkToSegment(): writes a 16-byte `struct ifinfomsg`
-            //   (AF_UNSPEC, type=1/ARPHRD_ETHER, ifIndex=2, flags=IFF_UP, change=IFF_UP).
-            // - NfNetlinkHeader.toSegment(): writes a 4-byte `struct nfgenmsg`
-            //   (NFPROTO_INET, NFNETLINK_V0, big-endian res_id=0x0001).
+            // - RtNetlinkHeader.linkToSegment(): the 16-byte `struct ifinfomsg` carried by
+            //   `ip link set dev eth0 up` (AF_UNSPEC, ARPHRD_ETHER, ifIndex=2, IFF_UP).
+            // - NfNetlinkHeader.toSegment(): the 4-byte `struct nfgenmsg` carried by `nft`
+            //   commands (NFPROTO_INET, NFNETLINK_V0, big-endian res_id=0x0001).
             // -------------------------------------------------------------------------------------
             MemorySegment linkSeg = RtNetlinkHeader.linkToSegment(
                 arena, RtNetlinkHeader.AF_UNSPEC, (short) 1, 2, RtNetlinkHeader.IFF_UP, RtNetlinkHeader.IFF_UP
@@ -148,9 +151,9 @@ public final class MessageFramingExample {
             // -------------------------------------------------------------------------------------
             // Step 4: Build and decode a synthetic NLMSG_ERROR ACK frame.
             //
-            // The Linux kernel acknowledges NLM_F_ACK requests by replying with an NLMSG_ERROR
-            // (type=2) message carrying `struct nlmsgerr` (20 bytes: int32 error + echoed nlmsghdr).
-            // An error field of 0 indicates success (ACK); negative values are -errno.
+            // Replaces checking Process.exitValue() + stderr text: the Linux kernel acknowledges
+            // NLM_F_ACK requests with an NLMSG_ERROR (type=2) carrying `struct nlmsgerr` (20 bytes).
+            // error == 0 means success (ACK); negative values are standard Linux -errno codes.
             // -------------------------------------------------------------------------------------
             MemorySegment ackPayload = arena.allocate(NetlinkLayouts.NLMSGERR_HDRLEN, NetlinkLayouts.NLMSG_ALIGNTO);
             ackPayload.set(ValueLayout.JAVA_INT, 0, 0); // 0 == kernel ACK (non-zero == -errno)
